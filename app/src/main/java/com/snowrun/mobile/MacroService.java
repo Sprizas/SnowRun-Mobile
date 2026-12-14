@@ -105,6 +105,27 @@ public class MacroService extends AccessibilityService {
     private State state; private Template start, menu, running, lobby;
     private int[] previous=null; private boolean moved=false;
 
+    // V0.5 gameplay tuning. All coordinates refer to the 678 x 305 image.
+    // These are visual heuristics, not actual in-game object sizes.
+    private static final long TARGET_BLOCK_MS=4500;
+    private static final int LOW_MOTION_STEPS=2;
+    private static final double LOW_MOTION_THRESHOLD=3.0;
+    private static final int LANES=7;
+    private final long[] blockedUntil=new long[LANES];
+    private int lastLane=-1, recoveryStage=0, recoverySide=1, noTargetFrames=0;
+    private int searchSide=1;
+    private float lastSteer=0;
+    private boolean lastSteerValid=false;
+    private final int GRID_W=WIDTH/2, GRID_H=HEIGHT/2;
+    private final byte[] mask=new byte[GRID_W*GRID_H];
+    private final int[] queue=new int[GRID_W*GRID_H];
+
+    private void resetNavigation(){
+        previous=null; moved=false; stuck=0; lastLane=-1;
+        recoveryStage=0; noTargetFrames=0; searchSide=1; lastSteer=0;
+        lastSteerValid=false; Arrays.fill(blockedUntil,0L);
+    }
+
     @Override protected void onServiceConnected(){
         super.onServiceConnected();
         connected = false;
@@ -141,6 +162,7 @@ public class MacroService extends AccessibilityService {
             return;
         }
         active=true; generation++; busy=false; errors=0; missing=0; stuck=0; previous=null; moved=false;
+        resetNavigation();
         change(State.APPROACH); schedule(450);
     }
     private void stop(String why){active=false; generation++; busy=false; h.removeCallbacks(captureTask); previous=null; if(overlay!=null)overlay.setText("START • "+why);}
@@ -191,18 +213,13 @@ public class MacroService extends AccessibilityService {
                 else if(age()>TELEPORT_LIMIT)stop("No arena");else schedule(350);
                 break;
             case COUNTDOWN:
-                if(age()>=COUNTDOWN){if(!inRun){if(age()>6000)stop("Lost arena");else schedule(300);break;}change(State.RUN);previous=null;stuck=0; moved=false; schedule(50);}
+                if(age()>=COUNTDOWN){if(!inRun){if(age()>6000)stop("Lost arena");else schedule(300);break;}change(State.RUN);resetNavigation(); schedule(50);}
                 else schedule(350);break;
             case RUN:
-                if(!inRun){if(++missing>=4){change(State.RETURN);schedule(500);}else schedule(350);break;}
+                if(!inRun){previous=null;moved=false;stuck=0;if(++missing>=4){change(State.RETURN);schedule(500);}else schedule(350);break;}
                 missing=0;
                 if(age()>RUN_LIMIT){change(State.RETURN);schedule(500);break;}
-                if(moved&&previous!=null){double diff=motion(px,previous);stuck=diff<4?stuck+1:0;}
-                previous=px;
-                if(stuck>=3){stuck=0;moved=false;joystick((searchTurn++%2==0?.7f:-.7f),.8f,750,false);break;}
-                float direction=target(px);
-                if(Float.isNaN(direction)){moved=false; joystick(0,0,420,true);}
-                else {moved=true;joystick(direction,-1,620,false);}
+                navigate(px);
                 break;
             case RETURN:
                 if(inRun){if(age()>RETURN_LIMIT)stop("Run did not end");else schedule(500);}
@@ -226,16 +243,187 @@ public class MacroService extends AccessibilityService {
             if(s>best.score){best.score=s;best.x=(x+t.w/2f)/WIDTH;best.y=(y+t.h/2f)/HEIGHT;}
         }return best;
     }
-    // Color-based proposal only: not semantic recognition or a snowball size classifier.
-    // Excludes HUD and character/pet row. Prefer nearer colorful clusters over isolated pixels.
-    private float target(int[] p){
-        double best=0;int bx=0;
-        for(int y=91;y<181;y+=8)for(int x=70;x<608;x+=8){int count=0;
-            for(int yy=y;yy<Math.min(y+16,181);yy+=2)for(int xx=x;xx<x+16;xx+=2){int c=p[yy*WIDTH+xx],r=(c>>16)&255,g=(c>>8)&255,b=c&255;int hi=Math.max(r,Math.max(g,b)),lo=Math.min(r,Math.min(g,b)); if(hi>100&&hi-lo>95&&!(r<90&&g<150&&b>r+55))count++;}
-            double score=count*(.65+y/180.0)*(1.0-.25*Math.abs(x-WIDTH/2.0)/(WIDTH/2.0));if(count>=7&&score>best){best=score;bx=x+8;}}
-        return best==0?Float.NaN:Math.max(-.9f,Math.min(.9f,(bx-WIDTH/2f)/(WIDTH*.27f)));
+    /** Screen-relative target proposal, independent of any game-memory or network access. */
+    private static class Target {
+        final int lane;
+        final float direction;
+        final double score;
+        Target(int lane,float direction,double score){this.lane=lane;this.direction=direction;this.score=score;}
     }
-    private double motion(int[] a,int[] b){long sum=0;int n=0;for(int y=92;y<180;y+=5)for(int x=75;x<600;x+=5){int c=a[y*WIDTH+x],d=b[y*WIDTH+x];for(int s=0;s<=16;s+=8){sum+=Math.abs(((c>>s)&255)-((d>>s)&255));n++;}}return (double)sum/n;}
+
+    private int laneFor(float direction){
+        return Math.max(0,Math.min(LANES-1,Math.round((direction+1f)*(LANES-1)/2f)));
+    }
+    private float directionFor(int x){
+        return Math.max(-1f,Math.min(1f,(x-WIDTH/2f)/(WIDTH*.33f)));
+    }
+    private void blockLastLane(long now){
+        if(lastLane<0)return;
+        blockedUntil[lastLane]=now+TARGET_BLOCK_MS;
+        // Adjacent directions are discouraged briefly, not permanently blacklisted.
+        if(lastLane>0)blockedUntil[lastLane-1]=Math.max(blockedUntil[lastLane-1],now+1800);
+        if(lastLane+1<LANES)blockedUntil[lastLane+1]=Math.max(blockedUntil[lastLane+1],now+1800);
+    }
+
+    private void navigate(int[] px){
+        long now=SystemClock.elapsedRealtime();
+        if(moved&&previous!=null){
+            double diff=motion(px,previous);
+            stuck=diff<LOW_MOTION_THRESHOLD?stuck+1:0;
+        }else stuck=0;
+        previous=px;
+
+        if(recoveryStage==1){
+            // Retreat was completed: move sideways and a little forward, then replan.
+            recoveryStage=0; moved=true; lastLane=laneFor(recoverySide);
+            joystick(recoverySide,-.25f,500,false);
+            return;
+        }
+        if(stuck>=LOW_MOTION_STEPS){
+            blockLastLane(now);
+            // Move away from the previous steering direction. Alternate for center hits.
+            recoverySide=lastLane<LANES/2?1:lastLane>LANES/2?-1:-recoverySide;
+            recoveryStage=1; stuck=0; moved=false; noTargetFrames=0; lastSteerValid=false;
+            joystick(recoverySide*.5f,.95f,600,false);
+            return;
+        }
+
+        Target target=chooseTarget(px,age(),now);
+        if(target==null){
+            lastSteerValid=false; noTargetFrames++; moved=false;
+            // Sweep in the same direction rather than oscillating left/right every frame.
+            if(noTargetFrames%3==0){
+                // Move into new terrain after two scans; use the opposite side next sweep.
+                moved=true; lastLane=laneFor(searchSide*.55f);
+                joystick(searchSide*.55f,-.85f,500,false);
+                searchSide=-searchSide;
+            }else{
+                cameraSweep(searchSide,340);
+            }
+            return;
+        }
+        noTargetFrames=0;
+        float d=target.direction;
+        // Smooth small changes, but never average across a blocked direction.
+        if(lastSteerValid&&Math.abs(d-lastSteer)<.40f
+                &&blockedUntil[laneFor(lastSteer)]<=now){
+            float smooth=.75f*d+.25f*lastSteer;
+            if(blockedUntil[laneFor(smooth)]<=now)d=smooth;
+        }
+        lastSteer=d; lastSteerValid=true; lastLane=laneFor(d); moved=true;
+        // Stronger lateral steering when a target is far to one side.
+        float forward=Math.abs(d)>.73f?.62f:.96f;
+        joystick(d,-forward,480,false);
+    }
+
+    private void cameraSweep(int direction,long ms){
+        Path p=new Path();
+        p.moveTo(realW*.72f,realH*.59f);
+        p.lineTo(realW*(.72f+direction*.12f),realH*.59f);
+        dispatch(p,ms);
+    }
+
+    /**
+     * Color groups for discrete collectibles. Cyan ice was underweighted in V0.4.
+     * Pale white snow and grey rocks are difficult to distinguish from terrain;
+     * we do not claim to recognize them reliably.
+     */
+    private int objectColor(int c){
+        int r=(c>>16)&255,g=(c>>8)&255,b=c&255;
+        int hi=Math.max(r,Math.max(g,b)),lo=Math.min(r,Math.min(g,b));
+        if(hi<105)return 0;
+        if(b>150&&g>135&&g-r>23&&b-r>30&&Math.abs(b-g)<75)return 2; // ice/cyan
+        if(hi-lo<74)return 0;
+        if(r>g+28&&r>b+28)return 1; // red, orange, gingerbread, gift ribbons
+        if(g>r+22&&g>b+18)return 3; // green
+        if(b>g+25&&r>g+15)return 4; // purple/pink
+        if(r>150&&g>120&&b<Math.min(r,g)-50)return 5; // yellow
+        if(hi-lo>95&&b>r+35)return 2;
+        return 0;
+    }
+
+    /**
+     * Find connected color components instead of rewarding any large bright patch.
+     * Score several nearby small objects together and favor reachable forward lanes.
+     * A time-based allowance is only a rough size proxy; perspective affects all boxes.
+     */
+    private Target chooseTarget(int[] p,long elapsed,long now){
+        Arrays.fill(mask,(byte)0);
+        double growth=Math.min(1.0,elapsed/85000.0);
+        // Exclude the center of the player/attached snowball, plus HUD and pet row.
+        double selfRx=43+48*growth,selfRy=29+30*growth;
+        for(int gy=47;gy<=95;gy++)for(int gx=28;gx<GRID_W-28;gx++){
+            int x=gx*2,y=gy*2;
+            double ux=(x-WIDTH*.5)/selfRx,uy=(y-177)/selfRy;
+            if(ux*ux+uy*uy<1)continue;
+            if(y>=174&&(x<185||x>530))continue; // thumbstick / outer controls
+            int color=objectColor(p[y*WIDTH+x]);
+            if(color!=0)mask[gy*GRID_W+gx]=(byte)color;
+        }
+        double[] scores=new double[LANES], directions=new double[LANES];
+        for(int idx=0;idx<mask.length;idx++){
+            int color=mask[idx];if(color==0)continue;
+            int head=0,tail=0;queue[tail++]=idx;mask[idx]=0;
+            int minX=GRID_W,maxX=0,minY=GRID_H,maxY=0,sumX=0,sumY=0;
+            while(head<tail){
+                int j=queue[head++],x=j%GRID_W,y=j/GRID_W;
+                minX=Math.min(minX,x);maxX=Math.max(maxX,x);
+                minY=Math.min(minY,y);maxY=Math.max(maxY,y);sumX+=x;sumY+=y;
+                // Four-connected components of the same coarse color.
+                if(x>0&&mask[j-1]==color){mask[j-1]=0;queue[tail++]=j-1;}
+                if(x+1<GRID_W&&mask[j+1]==color){mask[j+1]=0;queue[tail++]=j+1;}
+                if(y>0&&mask[j-GRID_W]==color){mask[j-GRID_W]=0;queue[tail++]=j-GRID_W;}
+                if(y+1<GRID_H&&mask[j+GRID_W]==color){mask[j+GRID_W]=0;queue[tail++]=j+GRID_W;}
+            }
+            if(tail<3)continue;
+            int w=(maxX-minX+1)*2,h=(maxY-minY+1)*2;
+            double boxLimit=34+42*growth;
+            // Large presents and tall candy canes are poor early targets. Even later,
+            // prefer clusters instead of a single giant object filling the camera.
+            if(w>boxLimit*1.6||h>boxLimit*1.6||tail>650+600*growth)continue;
+            int x=2*sumX/tail,y=2*sumY/tail;
+            float d=directionFor(x);int lane=laneFor(d);
+            if(blockedUntil[lane]>now)continue;
+            double density=(double)tail/((maxX-minX+1)*(maxY-minY+1));
+            if(density<.13)continue;
+            double sizePenalty=1.0/(1+Math.max(0,Math.max(w,h)/boxLimit-0.55)*1.5);
+            double tallPenalty=h>w*2.7?.65:1.0;
+            double near=.55+.8*Math.max(0,Math.min(1,(y-94)/96.0));
+            double quality=Math.min(5.5,Math.sqrt(tail))*near*sizePenalty*tallPenalty;
+            quality*=color==2?1.12:1.0;
+            quality*=1.0-.18*Math.abs(d);
+            scores[lane]+=quality;
+            directions[lane]+=quality*d;
+        }
+        Target best=null;
+        for(int lane=0;lane<LANES;lane++){
+            if(blockedUntil[lane]>now||scores[lane]<1.35)continue;
+            double score=Math.min(scores[lane],22.0);
+            // Neighboring objects indicate a useful collection route.
+            if(lane>0)score+=.16*Math.min(scores[lane-1],12.0);
+            if(lane+1<LANES)score+=.16*Math.min(scores[lane+1],12.0);
+            float d=(float)(directions[lane]/scores[lane]);
+            if(lastSteerValid&&Math.abs(d-lastSteer)<.30f)score*=1.10;
+            if(best==null||score>best.score)best=new Target(lane,d,score);
+        }
+        return best;
+    }
+
+    /** Median scene-change across separate tiles, ignoring center ball and most HUD.
+     * This is a movement proxy, not actual position tracking. */
+    private double motion(int[] a,int[] b){
+        double[] changes=new double[8];int index=0;
+        for(int y0:new int[]{99,140})for(int x0:new int[]{65,165,435,535}){
+            long sum=0;int n=0;
+            for(int y=y0;y<y0+35;y+=4)for(int x=x0;x<x0+70;x+=4){
+                int c=a[y*WIDTH+x],d=b[y*WIDTH+x];
+                for(int sh=0;sh<=16;sh+=8){sum+=Math.abs(((c>>sh)&255)-((d>>sh)&255));n++;}
+            }
+            changes[index++]=(double)sum/n;
+        }
+        Arrays.sort(changes);
+        return (changes[3]+changes[4]+changes[5])/3.0;
+    }
     private void tap(float x,float y){Path p=new Path();p.moveTo(x*realW,y*realH);dispatch(p,90);}
     private void joystick(float dx,float dy,long ms,boolean camera){Path p=new Path();
         if(camera){float sign=(searchTurn++%2==0?1:-1);p.moveTo(realW*.72f,realH*.59f);p.lineTo(realW*(.72f+sign*.13f),realH*.59f);dispatch(p,ms);return;}
