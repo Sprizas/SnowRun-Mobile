@@ -12,7 +12,7 @@ import android.view.accessibility.*;
 import android.widget.Button;
 import java.util.*;
 
-/** Snow Run V0.9: local image analysis and bounded touchscreen gestures. */
+/** Snow Run V0.10: local image analysis and bounded touchscreen gestures. */
 public class MacroService extends AccessibilityService {
     private static final long APPROACH_LIMIT=12000, TELEPORT_LIMIT=20000, COUNTDOWN=3000,
             RUN_LIMIT=100000, RETURN_LIMIT=35000, REWARD_WAIT=7000;
@@ -24,6 +24,8 @@ public class MacroService extends AccessibilityService {
     private static final long TARGET_BLOCK_MS=5500, NO_GROWTH_MS=2800;
     private static final long MOVE_MS=1100, RETREAT_MS=420, TURN_MS=300, ESCAPE_MS=800;
     private static final long EARLY_STALL_MS=2100;
+    private static final long MID_STALL_MS=2400;
+    private static final double TURN_ROUTE_GAIN=1.65;
     private static final double LOW_MOTION_THRESHOLD=2.2, MAX_LANE_RISK=.76;
     private final long[] blockedUntil=new long[LANES];
     private final byte[] mask=new byte[GRID_W*GRID_H];
@@ -83,6 +85,7 @@ public class MacroService extends AccessibilityService {
     private int progressAnchor=-1,progressSamples=0,barPending=-1;
     private long lastGrowth=0,escapeGraceUntil=0;
     private int escapeCount=0;
+    private long lastRouteTurn=0;
     // Native-resolution, locally matched HUD glyphs. No OCR service or new permissions.
     private int measuredSize=-1, frameSize=-1, pendingSize=-1;
     private long sizeSeenAt=0;
@@ -93,7 +96,7 @@ public class MacroService extends AccessibilityService {
         previous=null;moved=false;steerValid=false;stuck=0;lastLane=-1;
         escapeStage=0;escapeSide=1;searchSide=1;emptyFrames=0;lastSteer=0;
         progressAnchor=-1;progressSamples=0;barPending=-1;lastGrowth=SystemClock.elapsedRealtime();
-        escapeGraceUntil=0;escapeCount=0; measuredSize=frameSize=pendingSize=-1; sizeSeenAt=0; Arrays.fill(blockedUntil,0L);
+        escapeGraceUntil=0;escapeCount=0;lastRouteTurn=0; measuredSize=frameSize=pendingSize=-1; sizeSeenAt=0; Arrays.fill(blockedUntil,0L);
     }
     @Override protected void onServiceConnected(){
         super.onServiceConnected();connected=false;h.removeCallbacks(overlayMonitor);
@@ -191,9 +194,9 @@ public class MacroService extends AccessibilityService {
         }return best;
     }
 
-    // ------------------- V0.9 navigation -------------------
+    // ------------------- V0.10 navigation -------------------
     private static class Target{final int lane;final float direction;final double score;Target(int l,float d,double s){lane=l;direction=d;score=s;}}
-    private static class Scene{final double[] risk=new double[LANES],loot=new double[LANES],weighted=new double[LANES],far=new double[LANES],near=new double[LANES];}
+    private static class Scene{final double[] risk=new double[LANES],loot=new double[LANES],weighted=new double[LANES],far=new double[LANES],near=new double[LANES];final int[] count=new int[LANES],farCount=new int[LANES];}
     private static int laneFor(float d){return Math.max(0,Math.min(LANES-1,Math.round((d+1)*(LANES-1)/2f)));}
     private static float laneDirection(int lane){return lane*2f/(LANES-1)-1f;}
     private static float directionFor(int x){return Math.max(-1f,Math.min(1f,(x-WIDTH/2f)/(WIDTH*.37f)));}
@@ -536,9 +539,12 @@ public class MacroService extends AccessibilityService {
         }
         // New object pass, including low-saturation cyan ice, excludes pet row and attached objects.
         Arrays.fill(mask,(byte)0);double selfRx=42+36*growth,selfRy=28+27*growth;
-        for(int gy=46;gy<=102;gy++)for(int gx=19;gx<GRID_W-19;gx++){
+        for(int gy=43;gy<=94;gy++)for(int gx=19;gx<GRID_W-19;gx++){
             int x=gx*2,y=gy*2;double ux=(x-WIDTH*.5)/selfRx,uy=(y-177)/selfRy;
             if(ux*ux+uy*uy<1)continue;
+            // Attached objects and collection particles cover more of the middle
+            // of the screen as the ball grows. Ignore the near-central strip.
+            if(growth>.25&&y>153-22*growth&&Math.abs(x-WIDTH*.5)<30+29*growth)continue;
             if(y>=174&&(x<185||x>530))continue;
             int color=objectColor(p[y*WIDTH+x]);
             if(color==0&&growth<.62&&y>=94&&y<=180&&paleSnow(p,x,y))color=6;
@@ -572,26 +578,44 @@ public class MacroService extends AccessibilityService {
             if(color==6)quality*=growth<.20?1.35:growth<.42?.80:.40;
             // Avoid overwhelming the score with one large multicolored object.
             s.loot[lane]+=quality;s.weighted[lane]+=quality*d;
-            if(y<138)s.far[lane]+=quality;else s.near[lane]+=quality;
+            s.count[lane]++;
+            if(y<138){s.far[lane]+=quality;s.farCount[lane]++;}else s.near[lane]+=quality;
         }
         return s;
     }
-    /** Score a collection corridor, not merely the brightest individual target. */
+    /** Score forward collection corridors. Counts help a group of distinct
+     * smaller candidates outrank a single bright object. They are still visual
+     * components, not guaranteed separate collectible objects. */
+    private double routeScore(Scene s,int lane,long now){
+        if(blockedUntil[lane]>now||s.risk[lane]>=MAX_LANE_RISK||s.loot[lane]<1.1)return 0;
+        double score=(.92*Math.min(s.near[lane],15)+1.08*Math.min(s.far[lane],22)
+                +.70*Math.min(s.farCount[lane],12)+.28*Math.min(s.count[lane],16))
+                *Math.pow(1-s.risk[lane],1.65);
+        for(int j=Math.max(0,lane-1);j<=Math.min(LANES-1,lane+1);j++){
+            if(j==lane||s.risk[j]>=MAX_LANE_RISK||blockedUntil[j]>now)continue;
+            score+=.19*Math.min(s.far[j]+.5*s.near[j],16)*(1-s.risk[j])*(1-s.risk[lane]);
+        }
+        float d=(float)(s.weighted[lane]/s.loot[lane]);
+        score*=1-.24*Math.abs(d);
+        if(steerValid&&Math.abs(d-lastSteer)<.32f)score*=1.13;
+        return score;
+    }
     private Target chooseTarget(Scene s,long now){
         Target best=null;
         for(int lane=0;lane<LANES;lane++){
-            if(blockedUntil[lane]>now||s.risk[lane]>=MAX_LANE_RISK||s.loot[lane]<1.1)continue;
+            double score=routeScore(s,lane,now);
+            if(score<=0)continue;
             float d=(float)(s.weighted[lane]/s.loot[lane]);
-            double score=(Math.min(s.near[lane],17)+.76*Math.min(s.far[lane],19))*(1-.88*s.risk[lane]);
-            // Nearby lanes with more small objects make a useful sustained route.
-            for(int j=Math.max(0,lane-1);j<=Math.min(LANES-1,lane+1);j++){
-                if(j!=lane&&s.risk[j]<MAX_LANE_RISK&&blockedUntil[j]<=now)
-                    score+=.20*Math.min(s.loot[j],13)*(1-s.risk[j]);
-            }
-            score*=1-.30*Math.abs(d);
-            if(steerValid&&Math.abs(d-lastSteer)<.32f)score*=1.16;
             if(best==null||score>best.score)best=new Target(lane,d,score);
         }return best;
+    }
+    /** Turn to face a clearly more productive side rather than strafing along a wall.
+     * Require multiple distant candidates and a meaningful score advantage. */
+    private boolean shouldTurn(Scene s,Target t,long now){
+        if(t==null||Math.abs(t.direction)<.65f||now-lastRouteTurn<3000)return false;
+        int center=LANES/2;
+        double ahead=Math.max(routeScore(s,center,now),Math.max(routeScore(s,center-1,now),routeScore(s,center+1,now)));
+        return s.risk[t.lane]<.48&&s.farCount[t.lane]>=3&&t.score>Math.max(7,ahead*TURN_ROUTE_GAIN);
     }
     private double sideValue(Scene s,int side){
         double score=0;
@@ -627,7 +651,7 @@ public class MacroService extends AccessibilityService {
             lastGrowth=now;escapeGraceUntil=now+800;return;
         }
         double growth=growthStage(age());
-        long stallLimit=growth<.20?EARLY_STALL_MS:sizeFresh(now)&&measuredSize>=300?2200:NO_GROWTH_MS;
+        long stallLimit=growth<.20?EARLY_STALL_MS:growth<.62?MID_STALL_MS:2200;
         boolean stalled=progressSamples>=3&&now-lastGrowth>=stallLimit;
         boolean blocked=lastLane>=0&&scene.risk[lastLane]>=.90;
         boolean nearHazard=blocked&&now-lastGrowth>=1250;
@@ -638,8 +662,12 @@ public class MacroService extends AccessibilityService {
             int side=openSide(scene);
             // Repeated failed escapes: alternate instead of oscillating at a wall.
             escapeSide=escapeCount>=2?-escapeSide:side;
-            escapeStage=1;moved=false;steerValid=false;stuck=0;emptyFrames=0;
-            joystick(escapeSide*.65f,.85f,RETREAT_MS);return;
+            boolean retreat=stuck>=2||nearHazard||scene.risk[LANES/2]>=.82;
+            moved=false;steerValid=false;stuck=0;emptyFrames=0;
+            // Low growth alone does not mean a physical collision. Skip the
+            // backwards stroke when there is no evidence of an obstruction.
+            if(!retreat){escapeStage=2;lastRouteTurn=now;cameraSweep(escapeSide,TURN_MS,.22f);return;}
+            escapeStage=1;joystick(escapeSide*.65f,.85f,RETREAT_MS);return;
         }
         if(target==null){
             moved=false;steerValid=false;emptyFrames++;
@@ -650,7 +678,14 @@ public class MacroService extends AccessibilityService {
             }
             cameraSweep(searchSide,TURN_MS,.19f);return;
         }
-        emptyFrames=0;float d=target.direction;
+        emptyFrames=0;
+        if(shouldTurn(scene,target,now)){
+            lastRouteTurn=now;steerValid=false;moved=false;stuck=0;
+            // The camera turn changes the screen-relative lane coordinates.
+            Arrays.fill(blockedUntil,0L);
+            cameraSweep(target.direction<0?-1:1,260,.14f);return;
+        }
+        float d=target.direction;
         if(steerValid&&Math.abs(d-lastSteer)<.35f){float smooth=.75f*d+.25f*lastSteer;
             if(scene.risk[laneFor(smooth)]<MAX_LANE_RISK&&blockedUntil[laneFor(smooth)]<=now)d=smooth;}
         lastLane=laneFor(d);lastSteer=d;steerValid=true;moved=true;
@@ -658,7 +693,8 @@ public class MacroService extends AccessibilityService {
         if(scene.risk[LANES/2]>=.78&&Math.abs(d)>.45f){joystick(d<0?-1f:1f,-.15f,570);return;}
         // Commit longer only on a centered, low-risk, loot-rich route. Turn more
         // frequently on uncertain routes, and use short pulses near the boundary.
-        long duration=scene.risk[lastLane]<OPEN_RISK&&Math.abs(d)<.50f&&target.score>=4?MOVE_MS:(growth<.20?500:620);
+        long duration=scene.risk[lastLane]<OPEN_RISK&&Math.abs(d)<.50f&&target.score>=4?MOVE_MS:
+                scene.risk[lastLane]<.48&&Math.abs(d)<.72f&&target.score>=7?850:(growth<.20?500:620);
         // Shorter corrections if the path is uncertain; preserve fast forward runs on open ground.
         joystick(d,Math.abs(d)>.70f?-.58f:-1f,duration);
     }
@@ -669,7 +705,11 @@ public class MacroService extends AccessibilityService {
             changes[index++]=(double)sum/n;
         }Arrays.sort(changes);return(changes[3]+changes[4]+changes[5])/3;
     }
-    private void cameraSweep(int direction,long ms,float fraction){Path p=new Path();p.moveTo(realW*.72f,realH*.59f);p.lineTo(realW*(.72f+direction*fraction),realH*.59f);dispatch(p,ms);}
+    private void cameraSweep(int direction,long ms,float fraction){
+        // Keep both swipe endpoints on-screen and away from edge navigation.
+        float end=Math.max(.36f,Math.min(.94f,.66f+direction*fraction));
+        Path p=new Path();p.moveTo(realW*.66f,realH*.59f);p.lineTo(realW*end,realH*.59f);dispatch(p,ms);
+    }
     private void tap(float x,float y){Path p=new Path();p.moveTo(x*realW,y*realH);dispatch(p,90);}
     private void joystick(float dx,float dy,long ms){
         Path p=new Path();float len=(float)Math.hypot(dx,dy);if(len>1){dx/=len;dy/=len;}
