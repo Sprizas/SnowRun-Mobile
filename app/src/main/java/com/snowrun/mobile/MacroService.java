@@ -12,7 +12,7 @@ import android.view.accessibility.*;
 import android.widget.Button;
 import java.util.*;
 
-/** Snow Run V0.8: local image analysis and bounded touchscreen gestures. */
+/** Snow Run V0.9: local image analysis and bounded touchscreen gestures. */
 public class MacroService extends AccessibilityService {
     private static final long APPROACH_LIMIT=12000, TELEPORT_LIMIT=20000, COUNTDOWN=3000,
             RUN_LIMIT=100000, RETURN_LIMIT=35000, REWARD_WAIT=7000;
@@ -23,6 +23,7 @@ public class MacroService extends AccessibilityService {
     private static final int LANES=7, GRID_W=WIDTH/2, GRID_H=HEIGHT/2;
     private static final long TARGET_BLOCK_MS=5500, NO_GROWTH_MS=2800;
     private static final long MOVE_MS=1100, RETREAT_MS=420, TURN_MS=300, ESCAPE_MS=800;
+    private static final long EARLY_STALL_MS=2100;
     private static final double LOW_MOTION_THRESHOLD=2.2, MAX_LANE_RISK=.76;
     private final long[] blockedUntil=new long[LANES];
     private final byte[] mask=new byte[GRID_W*GRID_H];
@@ -79,7 +80,7 @@ public class MacroService extends AccessibilityService {
     private boolean moved=false,steerValid=false;
     private int stuck=0,lastLane=-1,escapeStage=0,escapeSide=1,searchSide=1,emptyFrames=0;
     private float lastSteer=0;
-    private int progressAnchor=-1,progressSamples=0;
+    private int progressAnchor=-1,progressSamples=0,barPending=-1;
     private long lastGrowth=0,escapeGraceUntil=0;
     private int escapeCount=0;
     // Native-resolution, locally matched HUD glyphs. No OCR service or new permissions.
@@ -91,7 +92,7 @@ public class MacroService extends AccessibilityService {
     private void resetNavigation(){
         previous=null;moved=false;steerValid=false;stuck=0;lastLane=-1;
         escapeStage=0;escapeSide=1;searchSide=1;emptyFrames=0;lastSteer=0;
-        progressAnchor=-1;progressSamples=0;lastGrowth=SystemClock.elapsedRealtime();
+        progressAnchor=-1;progressSamples=0;barPending=-1;lastGrowth=SystemClock.elapsedRealtime();
         escapeGraceUntil=0;escapeCount=0; measuredSize=frameSize=pendingSize=-1; sizeSeenAt=0; Arrays.fill(blockedUntil,0L);
     }
     @Override protected void onServiceConnected(){
@@ -190,7 +191,7 @@ public class MacroService extends AccessibilityService {
         }return best;
     }
 
-    // ------------------- V0.8 navigation -------------------
+    // ------------------- V0.9 navigation -------------------
     private static class Target{final int lane;final float direction;final double score;Target(int l,float d,double s){lane=l;direction=d;score=s;}}
     private static class Scene{final double[] risk=new double[LANES],loot=new double[LANES],weighted=new double[LANES],far=new double[LANES],near=new double[LANES];}
     private static int laneFor(float d){return Math.max(0,Math.min(LANES-1,Math.round((d+1)*(LANES-1)/2f)));}
@@ -428,16 +429,33 @@ public class MacroService extends AccessibilityService {
     }
     private void updateProgress(int[] p,long now){
         updateSize(now);
-        if(sizeFresh(now)){int fill=progressFill(p);if(fill>=0)progressAnchor=fill;progressSamples++;return;}
+        // Treat bar changes as secondary evidence even when OCR repeats an old value.
+        // Require two consistent samples to reduce false progress from combo overlays.
         int q=progressFill(p);
-        if(q<0)return;
-        if(progressAnchor<0){progressAnchor=q;lastGrowth=now;progressSamples=1;return;}
+        if(q<0){barPending=-1;return;}
         progressSamples++;
-        // A genuine fill increase, or a substantial bar reset after leveling.
-        // Small negative changes can be caused by text/particle occlusion.
-        if(q-progressAnchor>=4 || (progressAnchor>=75 && q<=35)){
-            progressAnchor=q;lastGrowth=now;escapeCount=0;
+        if(progressAnchor<0){progressAnchor=q;barPending=-1;lastGrowth=now;return;}
+        boolean advance=q-progressAnchor>=3 || (progressAnchor>=75 && q<=35);
+        if(advance){
+            if(barPending>=0 && Math.abs(q-barPending)<=18){
+                progressAnchor=q;barPending=-1;lastGrowth=now;escapeCount=0;
+            }else barPending=q;
+        }else barPending=-1;
+    }
+
+    /** Low-contrast, cool snow mound candidate. The contrast against nearby
+     * bright ground is essential: plain snow, UI white and flat cliffs are not targets.
+     * This is a visual approximation, not an actual object or size classification. */
+    private boolean paleSnow(int[] p,int x,int y){
+        int c=p[y*WIDTH+x],rr=r(c),gg=g(c),bb=b(c);
+        if(rr<208||rr>238||gg<222||gg>248||bb<230||bb>252||gg<rr||bb<gg||bb-rr>26)return false;
+        int bright=0, total=0;
+        for(int dy=-10;dy<=10;dy+=10)for(int dx=-10;dx<=10;dx+=10){
+            if(dx==0&&dy==0)continue;
+            int q=p[(y+dy)*WIDTH+x+dx];total++;
+            if(r(q)>=239&&g(q)>=246&&b(q)>=250&&r(q)-rr>=5)bright++;
         }
+        return total==8&&bright>=3;
     }
     private int objectColor(int c){
         int r=r(c),g=g(c),b=b(c),hi=Math.max(r,Math.max(g,b)),lo=Math.min(r,Math.min(g,b));
@@ -522,7 +540,9 @@ public class MacroService extends AccessibilityService {
             int x=gx*2,y=gy*2;double ux=(x-WIDTH*.5)/selfRx,uy=(y-177)/selfRy;
             if(ux*ux+uy*uy<1)continue;
             if(y>=174&&(x<185||x>530))continue;
-            int color=objectColor(p[y*WIDTH+x]);if(color!=0)mask[gy*GRID_W+gx]=(byte)color;
+            int color=objectColor(p[y*WIDTH+x]);
+            if(color==0&&growth<.62&&y>=94&&y<=180&&paleSnow(p,x,y))color=6;
+            if(color!=0)mask[gy*GRID_W+gx]=(byte)color;
         }
         for(int idx=0;idx<mask.length;idx++){
             int color=mask[idx];if(color==0)continue;
@@ -540,6 +560,8 @@ public class MacroService extends AccessibilityService {
             double limit=24+44*growth;
             if(w>limit*1.45||h>limit*1.45||tail>480+400*growth)continue;
             double density=(double)tail/((maxX-minX+1)*(maxY-minY+1));if(density<.13)continue;
+            // Pale snow candidates must be compact, not large terrain shadows or long borders.
+            if(color==6&&(tail<4||tail>115||w>29||h>29||w>h*3||h>w*3||density<.25))continue;
             float d=directionFor(x);int lane=laneFor(d);if(s.risk[lane]>=MAX_LANE_RISK)continue;
             double near=.70+1.10*Math.max(0,Math.min(1,(y-92)/112.0));
             double penalty=1/(1+Math.max(0,Math.max(w,h)/limit-.55)*1.6);
@@ -547,6 +569,7 @@ public class MacroService extends AccessibilityService {
             // Early collection favors small candy/gifts; ice becomes attractive later.
             if(color==2)quality*=growth<.22?.70:growth>.55?1.55:1.28;
             if(growth<.33&&Math.max(w,h)<=14)quality*=1.45;
+            if(color==6)quality*=growth<.20?1.35:growth<.42?.80:.40;
             // Avoid overwhelming the score with one large multicolored object.
             s.loot[lane]+=quality;s.weighted[lane]+=quality*d;
             if(y<138)s.far[lane]+=quality;else s.near[lane]+=quality;
@@ -603,7 +626,8 @@ public class MacroService extends AccessibilityService {
             else{moved=false;cameraSweep(escapeSide,TURN_MS,.20f);}
             lastGrowth=now;escapeGraceUntil=now+800;return;
         }
-        long stallLimit=sizeFresh(now)&&measuredSize>=300?2200:NO_GROWTH_MS;
+        double growth=growthStage(age());
+        long stallLimit=growth<.20?EARLY_STALL_MS:sizeFresh(now)&&measuredSize>=300?2200:NO_GROWTH_MS;
         boolean stalled=progressSamples>=3&&now-lastGrowth>=stallLimit;
         boolean blocked=lastLane>=0&&scene.risk[lastLane]>=.90;
         boolean nearHazard=blocked&&now-lastGrowth>=1250;
@@ -634,7 +658,7 @@ public class MacroService extends AccessibilityService {
         if(scene.risk[LANES/2]>=.78&&Math.abs(d)>.45f){joystick(d<0?-1f:1f,-.15f,570);return;}
         // Commit longer only on a centered, low-risk, loot-rich route. Turn more
         // frequently on uncertain routes, and use short pulses near the boundary.
-        long duration=scene.risk[lastLane]<OPEN_RISK&&Math.abs(d)<.50f&&target.score>=4?MOVE_MS:620;
+        long duration=scene.risk[lastLane]<OPEN_RISK&&Math.abs(d)<.50f&&target.score>=4?MOVE_MS:(growth<.20?500:620);
         // Shorter corrections if the path is uncertain; preserve fast forward runs on open ground.
         joystick(d,Math.abs(d)>.70f?-.58f:-1f,duration);
     }
