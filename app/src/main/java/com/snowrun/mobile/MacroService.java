@@ -12,7 +12,7 @@ import android.view.accessibility.*;
 import android.widget.Button;
 import java.util.*;
 
-/** Snow Run V0.7: local image analysis and bounded touchscreen gestures. */
+/** Snow Run V0.8: local image analysis and bounded touchscreen gestures. */
 public class MacroService extends AccessibilityService {
     private static final long APPROACH_LIMIT=12000, TELEPORT_LIMIT=20000, COUNTDOWN=3000,
             RUN_LIMIT=100000, RETURN_LIMIT=35000, REWARD_WAIT=7000;
@@ -22,7 +22,7 @@ public class MacroService extends AccessibilityService {
     // Gameplay tuning: risk-aware lanes, progress watchdog and longer movement bursts.
     private static final int LANES=7, GRID_W=WIDTH/2, GRID_H=HEIGHT/2;
     private static final long TARGET_BLOCK_MS=5500, NO_GROWTH_MS=2800;
-    private static final long MOVE_MS=950, RETREAT_MS=420, TURN_MS=300, ESCAPE_MS=800;
+    private static final long MOVE_MS=1100, RETREAT_MS=420, TURN_MS=300, ESCAPE_MS=800;
     private static final double LOW_MOTION_THRESHOLD=2.2, MAX_LANE_RISK=.76;
     private final long[] blockedUntil=new long[LANES];
     private final byte[] mask=new byte[GRID_W*GRID_H];
@@ -82,12 +82,17 @@ public class MacroService extends AccessibilityService {
     private int progressAnchor=-1,progressSamples=0;
     private long lastGrowth=0,escapeGraceUntil=0;
     private int escapeCount=0;
+    // Native-resolution, locally matched HUD glyphs. No OCR service or new permissions.
+    private int measuredSize=-1, frameSize=-1, pendingSize=-1;
+    private long sizeSeenAt=0;
+    private static final long SIZE_FRESH_MS=3200;
+    private static final int OCR_W=195, OCR_H=26;
     private static final double OPEN_RISK=.36;
     private void resetNavigation(){
         previous=null;moved=false;steerValid=false;stuck=0;lastLane=-1;
         escapeStage=0;escapeSide=1;searchSide=1;emptyFrames=0;lastSteer=0;
         progressAnchor=-1;progressSamples=0;lastGrowth=SystemClock.elapsedRealtime();
-        escapeGraceUntil=0;escapeCount=0;Arrays.fill(blockedUntil,0L);
+        escapeGraceUntil=0;escapeCount=0; measuredSize=frameSize=pendingSize=-1; sizeSeenAt=0; Arrays.fill(blockedUntil,0L);
     }
     @Override protected void onServiceConnected(){
         super.onServiceConnected();connected=false;h.removeCallbacks(overlayMonitor);
@@ -135,6 +140,7 @@ public class MacroService extends AccessibilityService {
                     if(realW<=realH||Math.abs((double)realW/realH-2712.0/1220)>.17){stop("Landscape/layout");return;}
                     scaled=Bitmap.createScaledBitmap(software,WIDTH,HEIGHT,true);
                     int[] px=new int[WIDTH*HEIGHT];scaled.getPixels(px,0,WIDTH,0,0,WIDTH,HEIGHT);
+                    frameSize=state==State.RUN?readSize(software):-1;
                     busy=false;errors=0;step(px);
                 }catch(Exception e){if(ticket==generation){busy=false;if(++errors>=4)stop("Screenshot error");else schedule(500);}}
                 finally{if(scaled!=null&&scaled!=software)scaled.recycle();if(software!=null)software.recycle();buf.close();}
@@ -184,7 +190,7 @@ public class MacroService extends AccessibilityService {
         }return best;
     }
 
-    // ------------------- V0.7 navigation -------------------
+    // ------------------- V0.8 navigation -------------------
     private static class Target{final int lane;final float direction;final double score;Target(int l,float d,double s){lane=l;direction=d;score=s;}}
     private static class Scene{final double[] risk=new double[LANES],loot=new double[LANES],weighted=new double[LANES],far=new double[LANES],near=new double[LANES];}
     private static int laneFor(float d){return Math.max(0,Math.min(LANES-1,Math.round((d+1)*(LANES-1)/2f)));}
@@ -192,6 +198,225 @@ public class MacroService extends AccessibilityService {
     private static float directionFor(int x){return Math.max(-1f,Math.min(1f,(x-WIDTH/2f)/(WIDTH*.37f)));}
     private static int r(int c){return(c>>16)&255;}private static int g(int c){return(c>>8)&255;}private static int b(int c){return c&255;}
     private static boolean cyan(int c){int r=r(c),g=g(c),b=b(c);return g>140&&b>150&&g-r>28&&b-r>35&&Math.abs(b-g)<85;}
+    // Font masks (12 x 16) learned from the supplied video, not from game memory.
+    private static final String GLYPH_CHARS="Size:cm0123456789";
+    private static final String[][] GLYPH_HEX={
+        {"fff0000000000000707feffef80fc03fe03f00ffffffe0e0",
+         "0f03fe7feffcf04f00fc07f81fe03f00f60f7ffffeffc0e0",
+         "fff0000000000000707feffef80fc03fe03f00f7ffffe0e0",
+         "0f03fe7feffcf04f00fc07f81fe03f00f60f7ffffeffc1f0",
+         "0f03fe7feffcf04f00fc07f83fe03f00f60f7ffffe7fc1f0",
+         "0f03fe7feffcf04f00fc07f81fe07f00f60f7ffffe7fc1f0",
+         "fff0000000000000f03feffcf04fc07f807f00f7ffffe1e0",
+         "0f03fe7feffcf04f00fc07f81fe03f00f60f7ffffeffc0f0",
+         "ffb0000000000000607feffef80fc03fe03f00f7ffffe0e0",
+         "0703fe7feffef80f80fc07fc3fe03f00f60f7ffffeffc0e0",
+         "0703fe7feffef80f80fc07fc1fe03f00f60f7ffffeffc0e0",
+         "0703fe7feffef80f80fc07fc3fe03f00f40f7ffffeffc0e0",
+         "0703fe7feffef80f80fc07fc3fe03f00f60f7ffffe7fc0e0",
+         "0703fe7feffef80f80fc07fc3fe03f00f60f7ffffe7fc060",
+         "7ff0000000000000707feffef80fc03fe03f01f7ffffe0e0",
+         "0f03fe7feffcf04f00fc07f81fe07f00f60f7ffffeffc1f0"},
+        {"3ffffffff07c0003ff3ff3ff3ff3ff3ff3ff3ff3ff3ff3ff",
+         "3fcffffff3e0000fffffffffffffffffffffffffffffffff",
+         "fff0000003fcffffff3e0fffffffffffffffffffffffffff",
+         "ffcffffff3e0000fffffffffffffffffffffffffffffffff",
+         "3fcffffff0600003ff3ff3ff3ff3ff3ff3ff3ff3ff3ff3ff",
+         "3fcffffff07c0003ff3ff3ff3ff3ff3ff3ff3ff3ff3ff3ff",
+         "3ffffffff0600003ff3ff3ff3ff3ff3ff3ff3ff3ff3ff3ff",
+         "3ffffffff07c0003ff3ff3fffff3ff3ff3ff3ff3ff3ff3ff",
+         "3ffffffff0600003fffff3fffff3ff3ff3ff3ff3ff3ff3ff"},
+        {"fff000000000000000000ffffffffe1f81f83f0fe0ffffff",
+         "7ff7ff7ff7ff07e07c0f81f81f81f03e07e0ffffffffffff",
+         "fff000000000000000000ffffff0fe1f81f03f0fe0ffffff",
+         "7ff7ff7ff7ff07e07c0f80f80f81f03e07e0ffffffffffff",
+         "fff0000000000000000007ff7ff07e07c0f81f07e0ffffff",
+         "fff000000000000000000ffffff0fe1f81f83f0fe0ffffff",
+         "ffffffffffff3fe0fc1f81f81f83f07e0fe0ffffffffffff",
+         "ffffffffffff0fe0fc1f81f01f03e07e0fe0ffffffffffff",
+         "ffefffffffff1fe0fc1f81f01f03f07e0fe0ffffffffffff",
+         "ffffffffffff8fe0fc0f81f01f03f07e0fe0ffeffeffcff8",
+         "ffffffffffff0fe0fc0f81f81f83f07e0fe0ffffffffffff",
+         "fff000000000000000000ffffff3fe1f81f83f0fe0ffffff",
+         "fff0000000000000000007ff7ff67e0780f01f07e27fffff",
+         "7ff7ff7ff7ff0fe07c0f80f80f81f03e07e0ffffffffffff",
+         "ffffffffffff1fe0fc1f81f81f83f07e0fe0ffffffffffff"},
+        {"fff0000000000000000000703fc79efffffff007f83fc070",
+         "0603fc7fe7fefdff0fffffffffff80f80ffc7fe7fe1fe070",
+         "fff0000000000000000000603fc79efffffff007f83fc070",
+         "0603fc7fe7fef9ff0fffffffffff80f80ffc7fe7fe1fe030",
+         "fff0000000000000000000603fcfdff0fffff80ffc7fe070",
+         "0603fc7fe7fef9ff8fffffffffff80f80ffc7fe7fe1fe070",
+         "0601f83fc3fc79e70effffffffff007007f83fc3fc1fc070",
+         "0701f83fc3fc79e70effffffffff007007f83fc3fc1fc070",
+         "0601f81f83fc79e70e70e7ffffff00f00700008004004004",
+         "0701f83fc3fc79e70efffffffff7007007f83fc3fc1fc070"},
+        {"fff0000000000000000000f0ffffff0f00000f0ffffff0f0",
+         "0f03fcfffffffff3fc0f00000000f03fcfffffffff3fc0f0",
+         "0f0ffcfffffffff3fc0f00000000f03fcfffffffff3fc0f0",
+         "fff0000000000000000000f03fcfff3fc0000f0ffffff0f0",
+         "0030000000000000000000f03fcfff3fc0000f0ffffff0f0",
+         "0f0ffcfffffffff3fc0f00000000f0ffcfffffffff3fc0f0",
+         "fff0000000000000000000f0ffffff0f0000030ffffff030",
+         "0f00000000000000000000f0ffffff0f00000f0ffffff0f0",
+         "0f03fcffffffffc3fc0f00000000f03fcfffffffff3fc0f0"},
+        {"fff0000000000000000000303fe7fff80f80f807ff3fe030",
+         "fff0000000000000000000301fc7fff8cf80f807ff7fe070",
+         "fff0000000000000000000707ffffff00f00f00fff7ff070",
+         "0301fe3ff3ff7ff7cef80f80f80f807ce7ff3ff3ff1fe030",
+         "0301fc7fe7fe7fff8cf80f80f80f80f8c7ff7fe7fe1fc070",
+         "fff0000000000000000000301fc7fff8cf80f807ff7fe030",
+         "fff0000000000000000000603fcffff8cf00f00fff7fe060",
+         "0301fe3ff3ff7ff7cef80f80f80f807c67ff3ff3ff1fe030",
+         "fff0000000000000000000707ff7fff00f00f007ff3ff070",
+         "0301fc3fe3fe7ff78cf80f80f80f8078c7ff3fe3fe1fc060",
+         "0701fe3ff3ff7fff86f00f00f00f00f867ff7ff7ff1fe030",
+         "0701fe7ff7ff7fff86f80f00f00f80f867ff3ff3ff1fe030",
+         "0301fc3fe3fe7ff78cf80f80f80f8078c7ff3fe3fe1fc030",
+         "0301fc3fe3fe7fff8cf80f80f80f8078c7ff3fe3fe1fc060",
+         "fff0000000000000000000607fe7fff80f00f807fe7fe060",
+         "fff0000000000000000000707ff7fff00f00f00fff7ff070",
+         "fff0000000000000000000703fcffff8cf00f80fff7fe070",
+         "0301fc3fe3fe7fff8cf80f80f80f80f8c7ff3fe3fe1fc030"},
+        {"fff000000000000000000c84ffeffec67c67c67c67c67c67",
+         "fff000000000000000000e84feefffef7e67e67e67e67e67",
+         "fff000000000000000000cc4ffefffe63e63e63e63e63e63",
+         "fff000000000000000000c84ffefffe77c63c63c63c63c63",
+         "c84feeffeffeffeef7ee7e67e67e67e67e67e67e67e67e67",
+         "e84feeffeffefffef7e77e67e67e67e67e67e67e67e67e67",
+         "fff000000000000000000c84feeffeef7e67e67e67e67e67",
+         "c84fdeffeffefffef7c67c63c63c63c63c63c63c63c63c63",
+         "fff000000000000000000c84ffffffc63c63c63c63c63c63",
+         "7ff000000000000000000c84ffefffe67c67c67c67c67c63",
+         "c84fdeffeffeffeee7c67c67c67c67c67c67c67c67c67c67",
+         "c84fdeffeffeffee67e67c67c67c67c67c67c67c67c67c67",
+         "c84fdeffeffefffe77e67c67c67c67c67c63c67c67c67c63",
+         "fff000000000000000000c84ffefffe63e63e63e63e63e63",
+         "fff000000000000000000c84fdefffe77c63c63c63c63c63"},
+        {"fff0000000000000607fe7fef9ff0ff0ff0ff9f7fe7fe060",
+         "0f01f83fc7fef9ff0ff0ff0ff0ff0ff0ff9f7fe3fc1f80e0",
+         "0401f87fc7fef9ff9ff0ff0ff0ff0ff1ff9f7fe3fc3f8060",
+         "0603f87fe7fef9ff9ff0ff0ff0ff0ff9ff9f7fe7fe3f8060"},
+        {"ffffffffffff0ff0ff0ff0ff0ff0ff0ff0ff0ff0ff0ff0ff",
+         "fff000000000000fffffffff0ff0ff0ff0ff0ff0ff0ff0ff",
+         "ffffffffffff07f07f07f07f07f07f07f07f07f07f07f07f"},
+        {"3ff0000000000000e07fcfff61f01f03e0f81f0fffffffff",
+         "0e07fcffefff61f01f01f03e07c0f81f07e0ffffffffffff",
+         "fff0000000000000607feffe01e03e07c0f81e07ff7ff7ff",
+         "03c0000000000000c0ffcffe01e03e0fc1f83f0fffffffff"},
+        {"7ff7fe7ff7fe03c0780fc0ff0ff01f01f61f7ffffeffc0e0",
+         "fff000000000000ffeffeffe0780fc0fe01f01fffeffe0c0",
+         "ffe7fe7fe7fc0780f00fc0fe0fe01f01f63e7feffcff80c0",
+         "ffe7fe7fe7fc0780f00fc0fe0fe01f01f63f7feffcff80c0",
+         "7fe7fe7fe7fc0780f00fc0fe0fe01f01f63e7feffcff80e0",
+         "fff000000000000ffeffeffe0f81fc1ff01f01ffffffe1e0"},
+        {"fff0000000000000780781e01e03c07bcfffffffff03c03c",
+         "fff00000000000003c0f00f03c03c079c7ffffffff01c01c",
+         "bff0000000000000780f01e03c03c073cfffffffff03c03c",
+         "03c0780700f01e03c03c03dc79c7fffffffffff01c01c01c",
+         "0780f00f01e03c03c03c07bc73cffffffffffff03c03c03c",
+         "0380780f00e01e03c03c03dc79cffffffffffff03c03c01c",
+         "fff0000000000000780f01e03c03c07bcfffffffff03c03c"},
+        {"fff0000000000003fe3fe3fe7e07fc7ff01f01f7feffe0e0",
+         "7fe7fe7fe7fe7807e07fc7fe7ff01f01f63fffeffeff80c0",
+         "fff0000000000003fe3fe3fe7f07fc7ff01f01f7feffe0e0",
+         "fff00000000000073e7fe7feff07fcfff01f01fffeffe1e0",
+         "7fe7fe7fe7fe7807e07fc7fe7fe03f01f43effeffcff81c0"},
+        {"0381ff1fe3fe7c07987fcffefdff8ff8778f7df3fe1fc070",
+         "fff0000000000000381fe7fc780ffcffef0ff0f7fe3fe070",
+         "0381fe3fe7fcfc0fb0ffcffeffff9ff9ff8ffcf7fe3fc060"},
+        {"fffffffffffff3ff3e03e03e03c07c0780f80f00f01e01e0",
+         "fffffffffffff1ff3e03e03e03c03c0780780f00f00f01e0",
+         "ffeffffffffff3ff3e03e03c03c0780780780f00f01e01e0",
+         "dffffffffffff1ff3e03e03e03c03c0780780f00f00e01e0"},
+        {"fff0000000000000f03fcf9ef1e7fe3fcf0ff0ff9f7fe0f0",
+         "0f03fc7fe79e70f79e7fe3fc7fef0ff0ff0ff9f7fe1fc0f0",
+         "0f03f87fc79e71e71e7fc3fc7fef1ef0ff0ff9e7fe3fc0e0",
+         "fff0000000000000e03f8fbef1e7fc7fcf1ee0ffbeffe0e0"},
+        {"fff0000000000000e03f8fbef0efff7ff00f01e7fc7f81c0",
+         "fff0000000000000e07fc7bef0f7ff3ff00f00e3fc7f81c0",
+         "3ef0000000000000e07fc7bef0e7ff3ff00e01e3fc7f8180"}
+    };
+    private static final int[][][] GLYPHS=decodeGlyphs();
+    private static int[][][] decodeGlyphs(){
+        int[][][] result=new int[GLYPH_HEX.length][][];
+        for(int i=0;i<GLYPH_HEX.length;i++){
+            result[i]=new int[GLYPH_HEX[i].length][16];
+            for(int j=0;j<GLYPH_HEX[i].length;j++)for(int y=0;y<16;y++)
+                result[i][j][y]=Integer.parseInt(GLYPH_HEX[i][j].substring(3*y,3*y+3),16);
+        }
+        return result;
+    }
+    private int readSize(Bitmap source){
+        // Crop only the visible Size: ... cm label. Reject unsupported layout changes.
+        int x=Math.round(source.getWidth()*1260f/2712), y=Math.round(source.getHeight()*296f/1220);
+        int right=Math.round(source.getWidth()*1455f/2712), bottom=Math.round(source.getHeight()*322f/1220);
+        if(x<0||y<0||right>source.getWidth()||bottom>source.getHeight()||right<=x||bottom<=y)return -1;
+        Bitmap crop=null, normalized=null;
+        try{
+            crop=Bitmap.createBitmap(source,x,y,right-x,bottom-y);
+            normalized=Bitmap.createScaledBitmap(crop,OCR_W,OCR_H,true);
+            int[] p=new int[OCR_W*OCR_H]; normalized.getPixels(p,0,OCR_W,0,0,OCR_W,OCR_H);
+            return readSizePixels(p);
+        }catch(RuntimeException e){return -1;}
+        finally{if(normalized!=null&&normalized!=crop&&normalized!=source)normalized.recycle();
+            if(crop!=null&&crop!=source)crop.recycle();}
+    }
+    // Read white glyph interiors against the outlined HUD font. Ambiguous or occluded labels are rejected.
+    private static int readSizePixels(int[] p){
+        if(p.length!=OCR_W*OCR_H)return -1;
+        boolean[] white=new boolean[p.length];int[] col=new int[OCR_W];
+        for(int y=0;y<OCR_H;y++)for(int x=0;x<OCR_W;x++){
+            int c=p[y*OCR_W+x];if(r(c)>220&&g(c)>220&&b(c)>220){white[y*OCR_W+x]=true;col[x]++;}
+        }
+        ArrayList<int[]> masks=new ArrayList<>();
+        for(int x=0;x<OCR_W;){
+            if(col[x]<=1){x++;continue;}
+            int lo=x;while(x<OCR_W&&col[x]>1)x++;int hi=x;
+            int top=OCR_H,bot=-1;
+            for(int yy=0;yy<OCR_H;yy++)for(int xx=lo;xx<hi;xx++)if(white[yy*OCR_W+xx]){top=Math.min(top,yy);bot=Math.max(bot,yy);}
+            if(bot<top)return -1;
+            int[] glyph=new int[16];
+            for(int yy=0;yy<16;yy++)for(int xx=0;xx<12;xx++){
+                int sy=top+Math.min(bot-top,(int)((yy+.5)*(bot-top+1)/16));
+                int sx=lo+Math.min(hi-lo-1,(int)((xx+.5)*(hi-lo)/12));
+                if(white[sy*OCR_W+sx])glyph[yy]|=1<<(11-xx);
+            }
+            masks.add(glyph);if(masks.size()>11)return -1;
+        }
+        int n=masks.size();if(n<8||n>11)return -1;int value=0;
+        for(int i=0;i<n;i++){
+            int start=i<5?i:i>=n-2?5+i-(n-2):7, end=i<5||i>=n-2?start+1:17;
+            int best=193,second=193,winner=-1;
+            for(int ch=start;ch<end;ch++){
+                int distance=193;
+                for(int[] template:GLYPHS[ch]){int err=0;for(int y=0;y<16;y++)err+=Integer.bitCount(template[y]^masks.get(i)[y]);distance=Math.min(distance,err);}
+                if(distance<best){second=best;best=distance;winner=ch;}else second=Math.min(second,distance);
+            }
+            if(best>46||winner<0||(end-start>1&&second-best<5))return -1;
+            if(i>=5&&i<n-2)value=value*10+winner-7;
+        }
+        return value;
+    }
+    private boolean sizeFresh(long now){return measuredSize>=0&&now-sizeSeenAt<=SIZE_FRESH_MS;}
+    private void updateSize(long now){
+        if(frameSize<0)return;
+        // Ignore small backwards OCR errors; require confirmation for unusually large jumps.
+        if(measuredSize>=0&&frameSize<measuredSize)return;
+        if(measuredSize>=0&&frameSize>measuredSize+35+Math.min(10,(now-sizeSeenAt)/1000)*28){
+            if(pendingSize<0||Math.abs(frameSize-pendingSize)>25){pendingSize=frameSize;return;}
+        }
+        pendingSize=-1;
+        if(measuredSize<0||frameSize>measuredSize){lastGrowth=now;escapeCount=0;}
+        measuredSize=frameSize;sizeSeenAt=now;
+    }
+    private double growthStage(long elapsed){
+        long now=SystemClock.elapsedRealtime();
+        if(sizeFresh(now))return Math.min(1.0,measuredSize/650.0);
+        // Never rely on OCR alone. Use conservative elapsed-time estimate when unreadable.
+        return Math.min(1.0,elapsed/105000.0);
+    }
+
     /** HUD fill is a progress proxy, not a centimeter reading. Level-up resets count as progress. */
     private int progressFill(int[] p){
         int[] counts=new int[7];int row=0;
@@ -202,6 +427,8 @@ public class MacroService extends AccessibilityService {
         return counts[3];
     }
     private void updateProgress(int[] p,long now){
+        updateSize(now);
+        if(sizeFresh(now)){int fill=progressFill(p);if(fill>=0)progressAnchor=fill;progressSamples++;return;}
         int q=progressFill(p);
         if(q<0)return;
         if(progressAnchor<0){progressAnchor=q;lastGrowth=now;progressSamples=1;return;}
@@ -220,10 +447,14 @@ public class MacroService extends AccessibilityService {
         if(hi-lo>95&&b>r+35)return 2;return 0;
     }
     private static boolean wallColor(int c){int r=r(c),g=g(c),b=b(c);return r<184&&g<209&&b>r+9&&b-g<75&&Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<100;}
+    private static boolean trunkColor(int c){
+        int r=r(c),g=g(c),b=b(c);
+        return r>=65&&r<=205&&r-g>=28&&g<r*.73&&b<g*.85&&g>=20;
+    }
     /** Estimate wall risk and detect large colorful structures BEFORE cropping the target area. */
     private Scene analyze(int[] p,long elapsed){
         Scene s=new Scene();Arrays.fill(mask,(byte)0);
-        double growth=Math.min(1.0,elapsed/90000.0);
+        double growth=growthStage(elapsed);
         // Large scenery must be recognized at its full visible extent, including above the HUD.
         // Merge all saturated colors here so a present and its ribbon are one obstacle.
         for(int gy=0;gy<=95;gy++)for(int gx=0;gx<GRID_W;gx++){
@@ -270,6 +501,19 @@ public class MacroService extends AccessibilityService {
             }
             double closeRatio=closeN==0?0:(double)close/closeN;
             double hazard=Math.max(ratio*1.12,closeRatio*1.50);
+            // Tall nearby tree trunks are immovable. Require vertical continuity to
+            // avoid penalizing small gingerbread collectibles of a similar color.
+            int bands=0;double strongest=0;
+            for(int y0=87;y0<159;y0+=18){
+                int total=0,brown=0;
+                for(int yy=y0;yy<y0+18;yy+=3)for(int xx=Math.max(0,x-28);xx<Math.min(WIDTH,x+29);xx+=3){
+                    if(yy>137&&Math.abs(xx-WIDTH*.5)<35+40*growth)continue;
+                    total++;if(trunkColor(p[yy*WIDTH+xx]))brown++;
+                }
+                double f=total==0?0:(double)brown/total;
+                if(f>.30)bands++;strongest=Math.max(strongest,f);
+            }
+            if(bands>=3&&strongest>.50)hazard=Math.max(hazard,.94);
             s.risk[l]=Math.max(s.risk[l],Math.min(.95,hazard));
         }
         // New object pass, including low-saturation cyan ice, excludes pet row and attached objects.
@@ -293,7 +537,7 @@ public class MacroService extends AccessibilityService {
             }
             if(tail<3)continue;
             int w=(maxX-minX+1)*2,h=(maxY-minY+1)*2,x=sumX*2/tail,y=sumY*2/tail;
-            double limit=22+37*growth;
+            double limit=24+44*growth;
             if(w>limit*1.45||h>limit*1.45||tail>480+400*growth)continue;
             double density=(double)tail/((maxX-minX+1)*(maxY-minY+1));if(density<.13)continue;
             float d=directionFor(x);int lane=laneFor(d);if(s.risk[lane]>=MAX_LANE_RISK)continue;
@@ -301,8 +545,8 @@ public class MacroService extends AccessibilityService {
             double penalty=1/(1+Math.max(0,Math.max(w,h)/limit-.55)*1.6);
             double quality=Math.min(4.8,Math.sqrt(tail))*near*penalty*(h>w*2.7?.65:1);
             // Early collection favors small candy/gifts; ice becomes attractive later.
-            if(color==2)quality*=growth<.22?.72:1.28;
-            if(growth<.33&&Math.max(w,h)<=12)quality*=1.35;
+            if(color==2)quality*=growth<.22?.70:growth>.55?1.55:1.28;
+            if(growth<.33&&Math.max(w,h)<=14)quality*=1.45;
             // Avoid overwhelming the score with one large multicolored object.
             s.loot[lane]+=quality;s.weighted[lane]+=quality*d;
             if(y<138)s.far[lane]+=quality;else s.near[lane]+=quality;
@@ -321,7 +565,7 @@ public class MacroService extends AccessibilityService {
                 if(j!=lane&&s.risk[j]<MAX_LANE_RISK&&blockedUntil[j]<=now)
                     score+=.20*Math.min(s.loot[j],13)*(1-s.risk[j]);
             }
-            score*=1-.20*Math.abs(d);
+            score*=1-.30*Math.abs(d);
             if(steerValid&&Math.abs(d-lastSteer)<.32f)score*=1.16;
             if(best==null||score>best.score)best=new Target(lane,d,score);
         }return best;
@@ -359,9 +603,12 @@ public class MacroService extends AccessibilityService {
             else{moved=false;cameraSweep(escapeSide,TURN_MS,.20f);}
             lastGrowth=now;escapeGraceUntil=now+800;return;
         }
-        boolean stalled=progressSamples>=3&&now-lastGrowth>=NO_GROWTH_MS;
+        long stallLimit=sizeFresh(now)&&measuredSize>=300?2200:NO_GROWTH_MS;
+        boolean stalled=progressSamples>=3&&now-lastGrowth>=stallLimit;
         boolean blocked=lastLane>=0&&scene.risk[lastLane]>=.90;
-        if(now>=escapeGraceUntil&&(stuck>=2||stalled||(blocked&&target==null))){
+        boolean nearHazard=blocked&&now-lastGrowth>=1250;
+        // Do not continue pushing a high-risk direction merely because another target exists.
+        if(now>=escapeGraceUntil&&(stuck>=2||stalled||nearHazard||(blocked&&target==null))){
             if(lastLane>=0)blockedUntil[lastLane]=now+TARGET_BLOCK_MS;
             escapeCount++;
             int side=openSide(scene);
@@ -387,7 +634,8 @@ public class MacroService extends AccessibilityService {
         if(scene.risk[LANES/2]>=.78&&Math.abs(d)>.45f){joystick(d<0?-1f:1f,-.15f,570);return;}
         // Commit longer only on a centered, low-risk, loot-rich route. Turn more
         // frequently on uncertain routes, and use short pulses near the boundary.
-        long duration=scene.risk[lastLane]<OPEN_RISK&&Math.abs(d)<.55f&&target.score>=4?MOVE_MS:620;
+        long duration=scene.risk[lastLane]<OPEN_RISK&&Math.abs(d)<.50f&&target.score>=4?MOVE_MS:620;
+        // Shorter corrections if the path is uncertain; preserve fast forward runs on open ground.
         joystick(d,Math.abs(d)>.70f?-.58f:-1f,duration);
     }
     private double motion(int[] a,int[] b){
