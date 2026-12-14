@@ -12,7 +12,7 @@ import android.view.accessibility.*;
 import android.widget.Button;
 import java.util.*;
 
-/** Snow Run V0.10: local image analysis and bounded touchscreen gestures. */
+/** Snow Run V0.11: local image analysis and bounded touchscreen gestures. */
 public class MacroService extends AccessibilityService {
     private static final long APPROACH_LIMIT=12000, TELEPORT_LIMIT=20000, COUNTDOWN=3000,
             RUN_LIMIT=100000, RETURN_LIMIT=35000, REWARD_WAIT=7000;
@@ -25,6 +25,7 @@ public class MacroService extends AccessibilityService {
     private static final long MOVE_MS=1100, RETREAT_MS=420, TURN_MS=300, ESCAPE_MS=800;
     private static final long EARLY_STALL_MS=2100;
     private static final long MID_STALL_MS=2400;
+    private static final double PRESENT_RISK=.92;
     private static final double TURN_ROUTE_GAIN=1.65;
     private static final double LOW_MOTION_THRESHOLD=2.2, MAX_LANE_RISK=.76;
     private final long[] blockedUntil=new long[LANES];
@@ -194,7 +195,7 @@ public class MacroService extends AccessibilityService {
         }return best;
     }
 
-    // ------------------- V0.10 navigation -------------------
+    // ------------------- V0.11 navigation -------------------
     private static class Target{final int lane;final float direction;final double score;Target(int l,float d,double s){lane=l;direction=d;score=s;}}
     private static class Scene{final double[] risk=new double[LANES],loot=new double[LANES],weighted=new double[LANES],far=new double[LANES],near=new double[LANES];final int[] count=new int[LANES],farCount=new int[LANES];}
     private static int laneFor(float d){return Math.max(0,Math.min(LANES-1,Math.round((d+1)*(LANES-1)/2f)));}
@@ -441,7 +442,10 @@ public class MacroService extends AccessibilityService {
         boolean advance=q-progressAnchor>=3 || (progressAnchor>=75 && q<=35);
         if(advance){
             if(barPending>=0 && Math.abs(q-barPending)<=18){
-                progressAnchor=q;barPending=-1;lastGrowth=now;escapeCount=0;
+                progressAnchor=q;barPending=-1;
+                // A changing bar can be an animation or combo overlay. Do not
+                // mask a stall if the current centimeter label is readable.
+                if(!sizeFresh(now)){lastGrowth=now;escapeCount=0;}
             }else barPending=q;
         }else barPending=-1;
     }
@@ -472,6 +476,49 @@ public class MacroService extends AccessibilityService {
         int r=r(c),g=g(c),b=b(c);
         return r>=65&&r<=205&&r-g>=28&&g<r*.73&&b<g*.85&&g>=20;
     }
+    /**
+     * The giant decorative purple presents are a recurring boundary landmark.
+     * Recognize tall, broad magenta panels by column support even when the
+     * timer/score interrupts their visible outline. Ignore the lower ball area.
+     * This deliberately does not classify small purple collectibles as obstacles.
+     */
+    private static boolean presentPurple(int c){
+        int rr=r(c),gg=g(c),bb=b(c);
+        return rr>=100&&bb>=145&&gg<115&&rr-gg>=55&&bb-gg>=80;
+    }
+    private void markGiantPresents(int[] p,Scene scene){
+        int[] votes=new int[WIDTH],tops=new int[WIDTH],bottoms=new int[WIDTH];
+        Arrays.fill(tops,HEIGHT);
+        for(int x=12;x<WIDTH-12;x+=2){
+            for(int y=4;y<=140;y+=2){
+                if(y<48&&((x>=42&&x<=205)||x>600))continue;
+                if(y>=56&&y<=86&&x>=260&&x<=451)continue;
+                if(presentPurple(p[y*WIDTH+x])){
+                    votes[x]++;tops[x]=Math.min(tops[x],y);bottoms[x]=y;
+                }
+            }
+        }
+        // A ribbon can split one large panel into two. Allow a short gap.
+        for(int x=12;x<WIDTH-12;){
+            if(votes[x]<10){x+=2;continue;}
+            int left=x,right=x,top=HEIGHT,bottom=0,columns=0,pixels=0,gap=0;
+            while(x<WIDTH-12&&gap<=12){
+                if(votes[x]>=10){
+                    right=x;top=Math.min(top,tops[x]);bottom=Math.max(bottom,bottoms[x]);
+                    columns++;pixels+=votes[x];gap=0;
+                }else gap+=2;
+                x+=2;
+            }
+            int width=right-left+2, height=bottom-top+2;
+            if(width<32||height<43||columns<13||pixels<250||bottom<80)continue;
+            double hazard=bottom>=92?PRESENT_RISK:.70;
+            int lo=laneFor(directionFor(left-12)),hi=laneFor(directionFor(right+12));
+            for(int lane=lo;lane<=hi;lane++)scene.risk[lane]=Math.max(scene.risk[lane],hazard);
+            if(lo>0)scene.risk[lo-1]=Math.max(scene.risk[lo-1],hazard*.60);
+            if(hi+1<LANES)scene.risk[hi+1]=Math.max(scene.risk[hi+1],hazard*.60);
+        }
+    }
+
     /** Estimate wall risk and detect large colorful structures BEFORE cropping the target area. */
     private Scene analyze(int[] p,long elapsed){
         Scene s=new Scene();Arrays.fill(mask,(byte)0);
@@ -505,6 +552,7 @@ public class MacroService extends AccessibilityService {
                 for(int l=left;l<=right;l++)s.risk[l]=Math.max(s.risk[l],hazard);
             }
         }
+        markGiantPresents(p,s);
         // Broad grey/blue cliff faces: use ground-facing band and upper reference band.
         for(int l=0;l<LANES;l++){
             int x=Math.round(WIDTH*.5f+laneDirection(l)*WIDTH*.37f);int n=0,walls=0;
@@ -650,6 +698,16 @@ public class MacroService extends AccessibilityService {
             else{moved=false;cameraSweep(escapeSide,TURN_MS,.20f);}
             lastGrowth=now;escapeGraceUntil=now+800;return;
         }
+        // Proactively turn toward a safe, populated side when the forward
+        // direction is occupied by a large obstacle. Avoid waiting for contact.
+        int center=LANES/2;
+        if(now>=escapeGraceUntil&&now-lastRouteTurn>=2000
+                &&scene.risk[center]>=.78&&target!=null
+                &&Math.abs(target.direction)>=.30f&&scene.risk[target.lane]<.48){
+            escapeSide=target.direction<0?-1:1;
+            lastRouteTurn=now;escapeStage=2;steerValid=false;moved=false;stuck=0;
+            cameraSweep(escapeSide,TURN_MS,.22f);return;
+        }
         double growth=growthStage(age());
         long stallLimit=growth<.20?EARLY_STALL_MS:growth<.62?MID_STALL_MS:2200;
         boolean stalled=progressSamples>=3&&now-lastGrowth>=stallLimit;
@@ -673,13 +731,14 @@ public class MacroService extends AccessibilityService {
             moved=false;steerValid=false;emptyFrames++;
             if(emptyFrames==1||emptyFrames%4==0)searchSide=openSide(scene);
             // Keep gathering while the forward path is visibly open. Limit blind exploration.
-            if(emptyFrames%2==1&&scene.risk[LANES/2]<OPEN_RISK&&blockedUntil[LANES/2]<=now){
+            if(emptyFrames%2==1&&scene.risk[LANES/2]<OPEN_RISK&&blockedUntil[LANES/2]<=now
+                    &&(emptyFrames==1||now-lastGrowth<1600)){
                 moved=true;lastLane=LANES/2;joystick(0,-1,620);return;
             }
             cameraSweep(searchSide,TURN_MS,.19f);return;
         }
         emptyFrames=0;
-        if(shouldTurn(scene,target,now)){
+        if(age()<83000&&shouldTurn(scene,target,now)){
             lastRouteTurn=now;steerValid=false;moved=false;stuck=0;
             // The camera turn changes the screen-relative lane coordinates.
             Arrays.fill(blockedUntil,0L);
