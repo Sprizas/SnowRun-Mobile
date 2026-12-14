@@ -12,7 +12,7 @@ import android.view.accessibility.*;
 import android.widget.Button;
 import java.util.*;
 
-/** Snow Run V0.6: local image analysis and bounded touchscreen gestures. */
+/** Snow Run V0.7: local image analysis and bounded touchscreen gestures. */
 public class MacroService extends AccessibilityService {
     private static final long APPROACH_LIMIT=12000, TELEPORT_LIMIT=20000, COUNTDOWN=3000,
             RUN_LIMIT=100000, RETURN_LIMIT=35000, REWARD_WAIT=7000;
@@ -21,8 +21,8 @@ public class MacroService extends AccessibilityService {
     private static final double CONF=.83;
     // Gameplay tuning: risk-aware lanes, progress watchdog and longer movement bursts.
     private static final int LANES=7, GRID_W=WIDTH/2, GRID_H=HEIGHT/2;
-    private static final long TARGET_BLOCK_MS=6500, NO_GROWTH_MS=3200;
-    private static final long MOVE_MS=740, RETREAT_MS=520, TURN_MS=320, ESCAPE_MS=900;
+    private static final long TARGET_BLOCK_MS=5500, NO_GROWTH_MS=2800;
+    private static final long MOVE_MS=950, RETREAT_MS=420, TURN_MS=300, ESCAPE_MS=800;
     private static final double LOW_MOTION_THRESHOLD=2.2, MAX_LANE_RISK=.76;
     private final long[] blockedUntil=new long[LANES];
     private final byte[] mask=new byte[GRID_W*GRID_H];
@@ -81,11 +81,13 @@ public class MacroService extends AccessibilityService {
     private float lastSteer=0;
     private int progressAnchor=-1,progressSamples=0;
     private long lastGrowth=0,escapeGraceUntil=0;
+    private int escapeCount=0;
+    private static final double OPEN_RISK=.36;
     private void resetNavigation(){
         previous=null;moved=false;steerValid=false;stuck=0;lastLane=-1;
         escapeStage=0;escapeSide=1;searchSide=1;emptyFrames=0;lastSteer=0;
         progressAnchor=-1;progressSamples=0;lastGrowth=SystemClock.elapsedRealtime();
-        escapeGraceUntil=0;Arrays.fill(blockedUntil,0L);
+        escapeGraceUntil=0;escapeCount=0;Arrays.fill(blockedUntil,0L);
     }
     @Override protected void onServiceConnected(){
         super.onServiceConnected();connected=false;h.removeCallbacks(overlayMonitor);
@@ -182,9 +184,9 @@ public class MacroService extends AccessibilityService {
         }return best;
     }
 
-    // ------------------- V0.6 navigation -------------------
+    // ------------------- V0.7 navigation -------------------
     private static class Target{final int lane;final float direction;final double score;Target(int l,float d,double s){lane=l;direction=d;score=s;}}
-    private static class Scene{final double[] risk=new double[LANES],loot=new double[LANES],weighted=new double[LANES];}
+    private static class Scene{final double[] risk=new double[LANES],loot=new double[LANES],weighted=new double[LANES],far=new double[LANES],near=new double[LANES];}
     private static int laneFor(float d){return Math.max(0,Math.min(LANES-1,Math.round((d+1)*(LANES-1)/2f)));}
     private static float laneDirection(int lane){return lane*2f/(LANES-1)-1f;}
     private static float directionFor(int x){return Math.max(-1f,Math.min(1f,(x-WIDTH/2f)/(WIDTH*.37f)));}
@@ -204,7 +206,11 @@ public class MacroService extends AccessibilityService {
         if(q<0)return;
         if(progressAnchor<0){progressAnchor=q;lastGrowth=now;progressSamples=1;return;}
         progressSamples++;
-        if(Math.abs(q-progressAnchor)>=5){progressAnchor=q;lastGrowth=now;}
+        // A genuine fill increase, or a substantial bar reset after leveling.
+        // Small negative changes can be caused by text/particle occlusion.
+        if(q-progressAnchor>=4 || (progressAnchor>=75 && q<=35)){
+            progressAnchor=q;lastGrowth=now;escapeCount=0;
+        }
     }
     private int objectColor(int c){
         int r=r(c),g=g(c),b=b(c),hi=Math.max(r,Math.max(g,b)),lo=Math.min(r,Math.min(g,b));
@@ -239,10 +245,12 @@ public class MacroService extends AccessibilityService {
                 if(y+1<GRID_H&&mask[j+GRID_W]!=0){mask[j+GRID_W]=0;queue[tail++]=j+GRID_W;}
             }
             int w=(maxX-minX+1)*2,h=(maxY-minY+1)*2;
-            if(maxY*2<90||minY*2>112)continue;
+            if(maxY*2<90||minY*2>130)continue;
             if((h>=57&&tail>=55)||(w>=68&&tail>=130)||(h>=40&&w>=40&&tail>=240)){
                 int left=laneFor(directionFor(minX*2)),right=laneFor(directionFor(maxX*2));
-                for(int l=left;l<=right;l++)s.risk[l]=Math.max(s.risk[l],.96);
+                // Distant scenery must not completely ban an otherwise productive lane.
+                double hazard=maxY*2>=146?.96:maxY*2>=115?.78:.35;
+                for(int l=left;l<=right;l++)s.risk[l]=Math.max(s.risk[l],hazard);
             }
         }
         // Broad grey/blue cliff faces: use ground-facing band and upper reference band.
@@ -253,7 +261,16 @@ public class MacroService extends AccessibilityService {
                 n++;if(wallColor(p[yy*WIDTH+xx]))walls++;
             }
             double ratio=n==0?0:(double)walls/n;
-            s.risk[l]=Math.max(s.risk[l],Math.min(.95,ratio*1.65));
+            // Weight wall-like pixels near the ground more heavily than distant cliffs.
+            int close=0,closeN=0;
+            for(int yy=145;yy<=190;yy+=3)for(int xx=Math.max(0,x-23);xx<Math.min(WIDTH,x+24);xx+=3){
+                if(Math.abs(xx-WIDTH*.5)<45+42*growth)continue;
+                if(yy>174&&(xx<185||xx>530))continue;
+                closeN++;if(wallColor(p[yy*WIDTH+xx]))close++;
+            }
+            double closeRatio=closeN==0?0:(double)close/closeN;
+            double hazard=Math.max(ratio*1.12,closeRatio*1.50);
+            s.risk[l]=Math.max(s.risk[l],Math.min(.95,hazard));
         }
         // New object pass, including low-saturation cyan ice, excludes pet row and attached objects.
         Arrays.fill(mask,(byte)0);double selfRx=42+36*growth,selfRy=28+27*growth;
@@ -276,78 +293,102 @@ public class MacroService extends AccessibilityService {
             }
             if(tail<3)continue;
             int w=(maxX-minX+1)*2,h=(maxY-minY+1)*2,x=sumX*2/tail,y=sumY*2/tail;
-            double limit=31+26*growth;
+            double limit=22+37*growth;
             if(w>limit*1.45||h>limit*1.45||tail>480+400*growth)continue;
             double density=(double)tail/((maxX-minX+1)*(maxY-minY+1));if(density<.13)continue;
             float d=directionFor(x);int lane=laneFor(d);if(s.risk[lane]>=MAX_LANE_RISK)continue;
-            double near=.65+1.05*Math.max(0,Math.min(1,(y-92)/112.0));
+            double near=.70+1.10*Math.max(0,Math.min(1,(y-92)/112.0));
             double penalty=1/(1+Math.max(0,Math.max(w,h)/limit-.55)*1.6);
             double quality=Math.min(4.8,Math.sqrt(tail))*near*penalty*(h>w*2.7?.65:1);
-            if(color==2)quality*=1.25;
+            // Early collection favors small candy/gifts; ice becomes attractive later.
+            if(color==2)quality*=growth<.22?.72:1.28;
+            if(growth<.33&&Math.max(w,h)<=12)quality*=1.35;
             // Avoid overwhelming the score with one large multicolored object.
             s.loot[lane]+=quality;s.weighted[lane]+=quality*d;
+            if(y<138)s.far[lane]+=quality;else s.near[lane]+=quality;
         }
         return s;
     }
+    /** Score a collection corridor, not merely the brightest individual target. */
     private Target chooseTarget(Scene s,long now){
         Target best=null;
         for(int lane=0;lane<LANES;lane++){
             if(blockedUntil[lane]>now||s.risk[lane]>=MAX_LANE_RISK||s.loot[lane]<1.1)continue;
             float d=(float)(s.weighted[lane]/s.loot[lane]);
-            double score=Math.min(s.loot[lane],24)*(1-.85*s.risk[lane])*(1-.12*Math.abs(d));
-            if(steerValid&&Math.abs(d-lastSteer)<.3f)score*=1.12;
+            double score=(Math.min(s.near[lane],17)+.76*Math.min(s.far[lane],19))*(1-.88*s.risk[lane]);
+            // Nearby lanes with more small objects make a useful sustained route.
+            for(int j=Math.max(0,lane-1);j<=Math.min(LANES-1,lane+1);j++){
+                if(j!=lane&&s.risk[j]<MAX_LANE_RISK&&blockedUntil[j]<=now)
+                    score+=.20*Math.min(s.loot[j],13)*(1-s.risk[j]);
+            }
+            score*=1-.20*Math.abs(d);
+            if(steerValid&&Math.abs(d-lastSteer)<.32f)score*=1.16;
             if(best==null||score>best.score)best=new Target(lane,d,score);
         }return best;
     }
+    private double sideValue(Scene s,int side){
+        double score=0;
+        for(int i=0;i<LANES;i++){
+            if((side<0&&i>=LANES/2)||(side>0&&i<=LANES/2))continue;
+            score+=(1-s.risk[i])*(.75+Math.min(s.loot[i],18)/5.0);
+        }return score;
+    }
     private int openSide(Scene s){
-        double left=0,right=0;for(int i=0;i<LANES/2;i++)left+=(1-s.risk[i])*(1+Math.min(s.loot[i],12)/15);
-        for(int i=LANES/2+1;i<LANES;i++)right+=(1-s.risk[i])*(1+Math.min(s.loot[i],12)/15);
-        if(Math.abs(left-right)<.12)return -escapeSide;return left>right?-1:1;
+        double left=sideValue(s,-1),right=sideValue(s,1);
+        if(Math.abs(left-right)<.20)return -escapeSide;
+        return left>right?-1:1;
     }
     private void navigate(int[] px){
         long now=SystemClock.elapsedRealtime();updateProgress(px,now);
         if(moved&&previous!=null)stuck=motion(px,previous)<LOW_MOTION_THRESHOLD?stuck+1:0;else stuck=0;
         previous=px;
         Scene scene=analyze(px,age());
-        // Three-stage escape: retreat, rotate toward open terrain, then advance. A camera turn
-        // changes screen-relative lane coordinates, so clear old lane locks after the turn.
-        if(escapeStage==1){escapeStage=2;moved=false;cameraSweep(escapeSide,TURN_MS,.23f);return;}
-        if(escapeStage==2){escapeStage=0;Arrays.fill(blockedUntil,0L);steerValid=false;stuck=0;
-            Target fresh=chooseTarget(scene,now);
-            if(fresh!=null){lastLane=fresh.lane;lastSteer=fresh.direction;steerValid=true;moved=true;joystick(fresh.direction,-.95f,ESCAPE_MS);}
-            else if(scene.risk[LANES/2]<.55){lastLane=LANES/2;moved=true;joystick(0,-1,ESCAPE_MS);}
+        Target target=chooseTarget(scene,now);
+        if(escapeStage==1){
+            // Retreated. Turn into the side with more open ground and loot.
+            escapeStage=2;moved=false;
+            cameraSweep(escapeSide,TURN_MS,escapeCount>=2?.29f:.22f);return;
+        }
+        if(escapeStage==2){
+            escapeStage=0;Arrays.fill(blockedUntil,0L);steerValid=false;stuck=0;
+            target=chooseTarget(scene,now);
+            // A turn changes lane coordinates. Reassess; don't force forward into a wall.
+            if(target!=null){lastLane=target.lane;lastSteer=target.direction;steerValid=true;moved=true;
+                joystick(target.direction,-.90f,ESCAPE_MS);}
+            else if(scene.risk[LANES/2]<OPEN_RISK){lastLane=LANES/2;moved=true;joystick(0,-1,ESCAPE_MS);}
             else{moved=false;cameraSweep(escapeSide,TURN_MS,.20f);}
-            lastGrowth=now;escapeGraceUntil=now+1200;return;
+            lastGrowth=now;escapeGraceUntil=now+800;return;
         }
         boolean stalled=progressSamples>=3&&now-lastGrowth>=NO_GROWTH_MS;
-        boolean blocked=lastLane>=0&&scene.risk[lastLane]>=.92;
-        Target target=chooseTarget(scene,now);
-        if(now>=escapeGraceUntil&&(stuck>=2||stalled|| (blocked&&target==null))){
+        boolean blocked=lastLane>=0&&scene.risk[lastLane]>=.90;
+        if(now>=escapeGraceUntil&&(stuck>=2||stalled||(blocked&&target==null))){
             if(lastLane>=0)blockedUntil[lastLane]=now+TARGET_BLOCK_MS;
-            escapeSide=openSide(scene);escapeStage=1;moved=false;steerValid=false;stuck=0;emptyFrames=0;
+            escapeCount++;
+            int side=openSide(scene);
+            // Repeated failed escapes: alternate instead of oscillating at a wall.
+            escapeSide=escapeCount>=2?-escapeSide:side;
+            escapeStage=1;moved=false;steerValid=false;stuck=0;emptyFrames=0;
             joystick(escapeSide*.65f,.85f,RETREAT_MS);return;
         }
         if(target==null){
             moved=false;steerValid=false;emptyFrames++;
-            // Sweep towards open terrain, preserving direction for several consecutive searches.
             if(emptyFrames==1||emptyFrames%4==0)searchSide=openSide(scene);
-            // Avoid spending every empty frame rotating. If the forward lane looks
-            // clear after a couple of sweeps, explore fresh terrain with a bounded step.
-            if(emptyFrames%3==0&&scene.risk[LANES/2]<.42&&blockedUntil[LANES/2]<=now){
-                moved=true;lastLane=LANES/2;joystick(0,-1,650);return;
+            // Keep gathering while the forward path is visibly open. Limit blind exploration.
+            if(emptyFrames%2==1&&scene.risk[LANES/2]<OPEN_RISK&&blockedUntil[LANES/2]<=now){
+                moved=true;lastLane=LANES/2;joystick(0,-1,620);return;
             }
-            cameraSweep(searchSide,TURN_MS,.17f);return;
+            cameraSweep(searchSide,TURN_MS,.19f);return;
         }
         emptyFrames=0;float d=target.direction;
-        if(steerValid&&Math.abs(d-lastSteer)<.35f){float smooth=.8f*d+.2f*lastSteer;
+        if(steerValid&&Math.abs(d-lastSteer)<.35f){float smooth=.75f*d+.25f*lastSteer;
             if(scene.risk[laneFor(smooth)]<MAX_LANE_RISK&&blockedUntil[laneFor(smooth)]<=now)d=smooth;}
         lastLane=laneFor(d);lastSteer=d;steerValid=true;moved=true;
-        // Longer forward holds reduce the time lost to screenshot/gesture setup.
-        // Very lateral targets receive a slightly shorter commitment.
-        if(scene.risk[LANES/2]>=.88&&Math.abs(d)>.55f){
-            // Slide sideways rather than driving into the giant object in front.
-            joystick(d<0?-1f:1f,-.15f,650);
-        }else joystick(d,Math.abs(d)>.73f?-.65f:-1f,Math.abs(d)>.73f?600:MOVE_MS);
+        // Near a wall, steer away laterally rather than repeatedly driving into it.
+        if(scene.risk[LANES/2]>=.78&&Math.abs(d)>.45f){joystick(d<0?-1f:1f,-.15f,570);return;}
+        // Commit longer only on a centered, low-risk, loot-rich route. Turn more
+        // frequently on uncertain routes, and use short pulses near the boundary.
+        long duration=scene.risk[lastLane]<OPEN_RISK&&Math.abs(d)<.55f&&target.score>=4?MOVE_MS:620;
+        joystick(d,Math.abs(d)>.70f?-.58f:-1f,duration);
     }
     private double motion(int[] a,int[] b){
         double[] changes=new double[8];int index=0;
