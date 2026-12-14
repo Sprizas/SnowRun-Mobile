@@ -2,6 +2,8 @@ package com.snowrun.mobile;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.SharedPreferences;
+import android.app.KeyguardManager;
 import android.graphics.*;
 import android.hardware.HardwareBuffer;
 import android.os.*;
@@ -20,6 +22,34 @@ public class MacroService extends AccessibilityService {
     private static final double CONF=.83;
     private final Handler h=new Handler(Looper.getMainLooper());
     private WindowManager wm; private Button overlay;
+    private SharedPreferences prefs;
+    private final Runnable captureTask = this::capture;
+    // Keep a strong reference: SharedPreferences holds listeners weakly.
+    private final SharedPreferences.OnSharedPreferenceChangeListener consentListener = (p, key) -> {
+        if (MainActivity.CONSENT.equals(key) && !hasConsent()) {
+            stop("Consent revoked");
+            // Android will disconnect the service and cancel its ongoing work.
+            disableSelf();
+        }
+    };
+
+    private boolean hasConsent() {
+        return prefs != null && prefs.getBoolean(MainActivity.CONSENT, false);
+    }
+
+    // Check consent and active app every time before capturing or sending input.
+    private boolean permitted() {
+        if (!hasConsent()) {
+            stop("Consent required");
+            disableSelf();
+            return false;
+        }
+        if (!roblox()) {
+            stop("Left Roblox");
+            return false;
+        }
+        return true;
+    }
     private boolean active=false, busy=false; private int generation=0, errors=0, missing=0, stuck=0, searchTurn=0;
     private long since=0, nextCapture=0; private int realW,realH;
     private enum State { APPROACH, ENTER, COUNTDOWN, RUN, RETURN, REWARDS }
@@ -28,6 +58,13 @@ public class MacroService extends AccessibilityService {
 
     @Override protected void onServiceConnected(){
         super.onServiceConnected();
+        if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(consentListener);
+        prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        prefs.registerOnSharedPreferenceChangeListener(consentListener);
+        if (!hasConsent()) {
+            disableSelf();
+            return;
+        }
         try {start=load("start"); menu=load("menu"); running=load("running"); lobby=load("lobby");} catch(Exception e){stopSelf();return;}
         wm=(WindowManager)getSystemService(WINDOW_SERVICE);
         overlay=new Button(this); overlay.setText("SNOW START"); overlay.setTextSize(11);
@@ -39,22 +76,27 @@ public class MacroService extends AccessibilityService {
     }
     private boolean roblox(){
         // Fail closed: only inject gestures when the active app is Roblox.
-        try {AccessibilityNodeInfo root=getRootInActiveWindow(); if(root==null)return false;
+        try {
+            KeyguardManager keyguard = (KeyguardManager)getSystemService(KEYGUARD_SERVICE);
+            if (keyguard == null || keyguard.isKeyguardLocked()) return false;
+            AccessibilityNodeInfo root=getRootInActiveWindow(); if(root==null)return false;
             CharSequence pkg=root.getPackageName(); boolean yes="com.roblox.client".contentEquals(pkg==null?"":pkg); root.recycle(); return yes;
         }catch(Exception e){return false;}
     }
     private void begin(){
-        if(!roblox()){overlay.setText("OPEN ROBLOX");return;}
+        if (!permitted()) return;
         active=true; generation++; busy=false; errors=0; missing=0; stuck=0; previous=null; moved=false;
         change(State.APPROACH); schedule(450);
     }
-    private void stop(String why){active=false; generation++; busy=false; h.removeCallbacksAndMessages(null); if(overlay!=null)overlay.setText("START • "+why);}
+    private void stop(String why){active=false; generation++; busy=false; h.removeCallbacks(captureTask); previous=null; if(overlay!=null)overlay.setText("START • "+why);}
     private void change(State s){state=s; since=SystemClock.elapsedRealtime(); missing=0; if(overlay!=null)overlay.setText("STOP • "+s.name());}
     private long age(){return SystemClock.elapsedRealtime()-since;}
-    private void schedule(long ms){if(active)h.postDelayed(this::capture,ms);}
+    private void schedule(long ms){
+        if(active){h.removeCallbacks(captureTask); h.postDelayed(captureTask,ms);}
+    }
     private void capture(){
         if(!active||busy)return;
-        if(!roblox()){stop("Left Roblox");return;}
+        if(!permitted())return;
         long delay=nextCapture-SystemClock.elapsedRealtime(); if(delay>0){schedule(delay);return;}
         busy=true; nextCapture=SystemClock.elapsedRealtime()+360; final int ticket=generation;
         takeScreenshot(Display.DEFAULT_DISPLAY,getMainExecutor(),new TakeScreenshotCallback(){
@@ -62,6 +104,9 @@ public class MacroService extends AccessibilityService {
                 HardwareBuffer buf=s.getHardwareBuffer(); Bitmap software=null, scaled=null;
                 try{
                     if(!active||ticket!=generation)return;
+                    // The foreground may have changed while Android took the screenshot.
+                    // Discard the result without reading pixels unless still permitted.
+                    if(!permitted())return;
                     Bitmap hw=Bitmap.wrapHardwareBuffer(buf,s.getColorSpace()); if(hw==null)throw new IllegalStateException("No bitmap");
                     realW=hw.getWidth();realH=hw.getHeight();software=hw.copy(Bitmap.Config.ARGB_8888,false); hw.recycle();
                     if(realW<=realH || Math.abs((double)realW/realH-2712.0/1220)>.17){stop("Landscape/layout");return;}
@@ -75,7 +120,7 @@ public class MacroService extends AccessibilityService {
         });
     }
     private void step(int[] px){
-        if(!active||!roblox()){stop("Left Roblox");return;}
+        if(!active||!permitted())return;
         Match run=match(px,running,.55,.18,.72,.32);
         boolean inRun=run.score>=CONF;
         switch(state){
@@ -142,13 +187,20 @@ public class MacroService extends AccessibilityService {
         float len=(float)Math.hypot(dx,dy);if(len>1){dx/=len;dy/=len;}
         float x=JOY_X*realW,y=JOY_Y*realH,r=JOY_RADIUS*realH;
         float ex=x+dx*r,ey=y+dy*r;p.moveTo(x,y);p.lineTo(ex,ey);
-        if(!active||!roblox()){stop("Left Roblox");return;}final int ticket=generation;
+        if(!active||!permitted())return;final int ticket=generation;
         GestureDescription.StrokeDescription drag=new GestureDescription.StrokeDescription(p,0,120,true);
         boolean ok=dispatchGesture(new GestureDescription.Builder().addStroke(drag).build(),new GestureResultCallback(){
             @Override public void onCompleted(GestureDescription g){
-                // Always terminate the continued touch, even if STOP was pressed during the drag.
+                // Never send another gesture into a different app or after revocation.
+                // Disconnect if a continued touch cannot be safely terminated.
+                if(!hasConsent() || !roblox()) {
+                    stop("Permission or foreground changed");
+                    disableSelf();
+                    return;
+                }
+                // Release the continued touch immediately if STOP was pressed.
                 Path hold=new Path();hold.moveTo(ex,ey);
-                boolean continuing=active&&ticket==generation&&roblox();
+                boolean continuing=active&&ticket==generation;
                 GestureDescription.StrokeDescription end=drag.continueStroke(hold,0,continuing?Math.max(1,ms-120):1,false);
                 boolean accepted=dispatchGesture(new GestureDescription.Builder().addStroke(end).build(),new GestureResultCallback(){
                     @Override public void onCompleted(GestureDescription g2){if(active&&ticket==generation)schedule(70);}
@@ -159,7 +211,7 @@ public class MacroService extends AccessibilityService {
         },h);if(!ok)stop("Gesture rejected");
     }
     private void dispatch(Path p,long ms){
-        if(!active||!roblox()){stop("Left Roblox");return;}final int ticket=generation;
+        if(!active||!permitted())return;final int ticket=generation;
         boolean ok=dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(p,0,ms)).build(),new GestureResultCallback(){
             @Override public void onCompleted(GestureDescription g){if(active&&ticket==generation)schedule(70);}
             @Override public void onCancelled(GestureDescription g){if(active&&ticket==generation)stop("Gesture cancelled");}
@@ -167,5 +219,11 @@ public class MacroService extends AccessibilityService {
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent e){}
     @Override public void onInterrupt(){stop("Interrupted");}
-    @Override public void onDestroy(){stop("Disabled");if(wm!=null&&overlay!=null)try{wm.removeView(overlay);}catch(Exception ignored){}super.onDestroy();}
+    @Override public void onDestroy(){
+        stop("Disabled");
+        if(prefs!=null) prefs.unregisterOnSharedPreferenceChangeListener(consentListener);
+        if(wm!=null&&overlay!=null)try{wm.removeView(overlay);}catch(Exception ignored){}
+        overlay=null;
+        super.onDestroy();
+    }
 }
