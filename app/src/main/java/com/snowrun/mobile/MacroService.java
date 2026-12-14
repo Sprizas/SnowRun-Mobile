@@ -23,18 +23,67 @@ public class MacroService extends AccessibilityService {
     private final Handler h=new Handler(Looper.getMainLooper());
     private WindowManager wm; private Button overlay;
     private SharedPreferences prefs;
+    // Shared with the companion activity's on/off control. Defaults to on for upgrades.
+    public static final String OVERLAY_ENABLED = "overlay_enabled";
+    private boolean connected = false;
+    private long gestureUntil = 0;
+    private final Runnable overlayMonitor = new Runnable() {
+        @Override public void run() {
+            if (!connected) return;
+            refreshOverlay();
+            if (connected) h.postDelayed(this, 500);
+        }
+    };
     private final Runnable captureTask = this::capture;
     // Keep a strong reference: SharedPreferences holds listeners weakly.
     private final SharedPreferences.OnSharedPreferenceChangeListener consentListener = (p, key) -> {
         if (MainActivity.CONSENT.equals(key) && !hasConsent()) {
             stop("Consent revoked");
             // Android will disconnect the service and cancel its ongoing work.
+            removeOverlay();
             disableSelf();
+        } else if (OVERLAY_ENABLED.equals(key)) {
+            refreshOverlay();
         }
     };
 
     private boolean hasConsent() {
         return prefs != null && prefs.getBoolean(MainActivity.CONSENT, false);
+    }
+
+    private boolean overlayEnabled() {
+        return prefs != null && prefs.getBoolean(OVERLAY_ENABLED, true);
+    }
+
+    private void removeOverlay() {
+        if (wm != null && overlay != null) {
+            try { wm.removeViewImmediate(overlay); } catch (RuntimeException ignored) {}
+        }
+        overlay = null;
+    }
+
+    // Visibility is independent of permission: switching apps stops the run, not the service.
+    // Only display the controls over Roblox. Never restart gameplay automatically.
+    private void refreshOverlay() {
+        if (!connected) return;
+        if (!hasConsent() || !overlayEnabled() || !roblox()) {
+            if (active) stop("Paused");
+            removeOverlay();
+            return;
+        }
+        if (overlay != null || wm == null) return;
+        Button button = new Button(this);
+        button.setText("SNOW START");
+        button.setTextSize(11);
+        WindowManager.LayoutParams p = new WindowManager.LayoutParams(-2,-2,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT);
+        p.gravity = Gravity.TOP | Gravity.RIGHT;
+        p.y = 110;
+        button.setOnClickListener(v -> { if(active) stop("Stopped"); else begin(); });
+        try { wm.addView(button, p); overlay = button; }
+        catch (RuntimeException ignored) { /* retry on next monitor tick */ }
     }
 
     // Check consent and active app every time before capturing or sending input.
@@ -44,8 +93,8 @@ public class MacroService extends AccessibilityService {
             disableSelf();
             return false;
         }
-        if (!roblox()) {
-            stop("Left Roblox");
+        if (!overlayEnabled() || !roblox()) {
+            stop("Paused");
             return false;
         }
         return true;
@@ -58,6 +107,10 @@ public class MacroService extends AccessibilityService {
 
     @Override protected void onServiceConnected(){
         super.onServiceConnected();
+        connected = false;
+        h.removeCallbacks(overlayMonitor);
+        stop("Reconnected");
+        removeOverlay();
         if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(consentListener);
         prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         prefs.registerOnSharedPreferenceChangeListener(consentListener);
@@ -67,24 +120,26 @@ public class MacroService extends AccessibilityService {
         }
         try {start=load("start"); menu=load("menu"); running=load("running"); lobby=load("lobby");} catch(Exception e){stopSelf();return;}
         wm=(WindowManager)getSystemService(WINDOW_SERVICE);
-        overlay=new Button(this); overlay.setText("SNOW START"); overlay.setTextSize(11);
-        WindowManager.LayoutParams p=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,PixelFormat.TRANSLUCENT);
-        p.gravity=Gravity.TOP|Gravity.RIGHT; p.y=110;
-        wm.addView(overlay,p);
-        overlay.setOnClickListener(v->{if(active)stop("Stopped"); else begin();});
+        connected = true;
+        refreshOverlay();
+        h.postDelayed(overlayMonitor, 500);
     }
     private boolean roblox(){
         // Fail closed: only inject gestures when the active app is Roblox.
         try {
             KeyguardManager keyguard = (KeyguardManager)getSystemService(KEYGUARD_SERVICE);
-            if (keyguard == null || keyguard.isKeyguardLocked()) return false;
+            PowerManager power = (PowerManager)getSystemService(POWER_SERVICE);
+            if (keyguard == null || keyguard.isKeyguardLocked() || power == null || !power.isInteractive()) return false;
             AccessibilityNodeInfo root=getRootInActiveWindow(); if(root==null)return false;
             CharSequence pkg=root.getPackageName(); boolean yes="com.roblox.client".contentEquals(pkg==null?"":pkg); root.recycle(); return yes;
         }catch(Exception e){return false;}
     }
     private void begin(){
         if (!permitted()) return;
+        if (SystemClock.elapsedRealtime() < gestureUntil) {
+            if (overlay != null) overlay.setText("START • Try again");
+            return;
+        }
         active=true; generation++; busy=false; errors=0; missing=0; stuck=0; previous=null; moved=false;
         change(State.APPROACH); schedule(450);
     }
@@ -187,43 +242,45 @@ public class MacroService extends AccessibilityService {
         float len=(float)Math.hypot(dx,dy);if(len>1){dx/=len;dy/=len;}
         float x=JOY_X*realW,y=JOY_Y*realH,r=JOY_RADIUS*realH;
         float ex=x+dx*r,ey=y+dy*r;p.moveTo(x,y);p.lineTo(ex,ey);
-        if(!active||!permitted())return;final int ticket=generation;
-        GestureDescription.StrokeDescription drag=new GestureDescription.StrokeDescription(p,0,120,true);
-        boolean ok=dispatchGesture(new GestureDescription.Builder().addStroke(drag).build(),new GestureResultCallback(){
-            @Override public void onCompleted(GestureDescription g){
-                // Never send another gesture into a different app or after revocation.
-                // Disconnect if a continued touch cannot be safely terminated.
-                if(!hasConsent() || !roblox()) {
-                    stop("Permission or foreground changed");
-                    disableSelf();
-                    return;
-                }
-                // Release the continued touch immediately if STOP was pressed.
-                Path hold=new Path();hold.moveTo(ex,ey);
-                boolean continuing=active&&ticket==generation;
-                GestureDescription.StrokeDescription end=drag.continueStroke(hold,0,continuing?Math.max(1,ms-120):1,false);
-                boolean accepted=dispatchGesture(new GestureDescription.Builder().addStroke(end).build(),new GestureResultCallback(){
-                    @Override public void onCompleted(GestureDescription g2){if(active&&ticket==generation)schedule(70);}
-                    @Override public void onCancelled(GestureDescription g2){if(active&&ticket==generation)stop("Gesture cancelled");}
-                },h);if(!accepted&&active&&ticket==generation)stop("Hold rejected");
+        // A single finite stroke replaces the previous continued touch. Small
+        // movements near the endpoint approximate a joystick hold, with no
+        // second gesture needed after the foreground app changes.
+        float distance=(float)Math.hypot(ex-x,ey-y);
+        if(distance>0 && ms>120){
+            float ux=(ex-x)/distance,uy=(ey-y)/distance;
+            float wiggle=Math.max(1f,Math.min(4f,distance*.06f));
+            float remaining=distance*(ms-120)/120f;
+            boolean inward=true;
+            float pos=0;
+            for(int i=0;i<512 && remaining>.01f;i++){
+                float step=Math.min(wiggle,remaining);
+                pos+=inward?-step:step;
+                p.lineTo(ex+ux*pos,ey+uy*pos);
+                remaining-=step;
+                inward=!inward;
             }
-            @Override public void onCancelled(GestureDescription g){if(active&&ticket==generation)stop("Gesture cancelled");}
-        },h);if(!ok)stop("Gesture rejected");
+        }
+        dispatch(p,ms);
     }
     private void dispatch(Path p,long ms){
         if(!active||!permitted())return;final int ticket=generation;
+        // A dispatched stroke is bounded and ends without any follow-up input.
+        gestureUntil=SystemClock.elapsedRealtime()+ms+100;
         boolean ok=dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(p,0,ms)).build(),new GestureResultCallback(){
             @Override public void onCompleted(GestureDescription g){if(active&&ticket==generation)schedule(70);}
             @Override public void onCancelled(GestureDescription g){if(active&&ticket==generation)stop("Gesture cancelled");}
         },h);if(!ok)stop("Gesture rejected");
     }
-    @Override public void onAccessibilityEvent(AccessibilityEvent e){}
+    @Override public void onAccessibilityEvent(AccessibilityEvent e){
+        if (connected) refreshOverlay();
+    }
     @Override public void onInterrupt(){stop("Interrupted");}
     @Override public void onDestroy(){
+        connected=false;
+        h.removeCallbacks(overlayMonitor);
         stop("Disabled");
         if(prefs!=null) prefs.unregisterOnSharedPreferenceChangeListener(consentListener);
-        if(wm!=null&&overlay!=null)try{wm.removeView(overlay);}catch(Exception ignored){}
-        overlay=null;
+        removeOverlay();
         super.onDestroy();
     }
 }
