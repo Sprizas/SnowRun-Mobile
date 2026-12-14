@@ -13,7 +13,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
@@ -292,7 +291,22 @@ jobs:
           unzip -q project.zip -d project
       - name: Build debug APK
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+          # GitHub's Ubuntu runner already provides the Android SDK.
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          if [[ ! -f "$SDK_ROOT/platforms/android-35/android.jar" || ! -x "$SDK_ROOT/build-tools/35.0.0/aapt2" ]]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+            if [[ -z "$SDKMANAGER" ]]; then
+              SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+            fi
+            if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+              echo 'Android sdkmanager not found' >&2
+              exit 1
+            fi
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses < <(yes)
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platforms;android-35' 'build-tools;35.0.0'
+          fi
           cd project
           gradle --no-daemon assembleDebug
       - uses: actions/upload-artifact@v4
