@@ -12,7 +12,7 @@ import android.view.accessibility.*;
 import android.widget.Button;
 import java.util.*;
 
-/** Snow Run V0.11: local image analysis and bounded touchscreen gestures. */
+/** Snow Run V0.12: local image analysis and bounded touchscreen gestures. */
 public class MacroService extends AccessibilityService {
     private static final long APPROACH_LIMIT=12000, TELEPORT_LIMIT=20000, COUNTDOWN=3000,
             RUN_LIMIT=100000, RETURN_LIMIT=35000, REWARD_WAIT=7000;
@@ -23,8 +23,8 @@ public class MacroService extends AccessibilityService {
     private static final int LANES=7, GRID_W=WIDTH/2, GRID_H=HEIGHT/2;
     private static final long TARGET_BLOCK_MS=5500, NO_GROWTH_MS=2800;
     private static final long MOVE_MS=1100, RETREAT_MS=420, TURN_MS=300, ESCAPE_MS=800;
-    private static final long EARLY_STALL_MS=2100;
-    private static final long MID_STALL_MS=2400;
+    private static final long EARLY_STALL_MS=2600;
+    private static final long MID_STALL_MS=2800;
     private static final double PRESENT_RISK=.92;
     private static final double TURN_ROUTE_GAIN=1.65;
     private static final double LOW_MOTION_THRESHOLD=2.2, MAX_LANE_RISK=.76;
@@ -90,6 +90,21 @@ public class MacroService extends AccessibilityService {
     // Native-resolution, locally matched HUD glyphs. No OCR service or new permissions.
     private int measuredSize=-1, frameSize=-1, pendingSize=-1;
     private long sizeSeenAt=0;
+    // A verified increase in the HUD size makes an already safe route worth keeping.
+    // Do not infer productivity from a changing camera or a progress-bar animation.
+    private int paceAnchor=-1;
+    private long paceAnchorAt=0, productiveUntil=0;
+    private static final long PACE_WINDOW_MS=3000, PRODUCTIVE_HOLD_MS=1800;
+    private static final int PACE_MIN_GAIN=20;
+    private boolean productive(long now){return sizeFresh(now)&&now<productiveUntil;}
+    private void updatePace(int size,long now){
+        if(paceAnchor<0||now-paceAnchorAt>PACE_WINDOW_MS){paceAnchor=size;paceAnchorAt=now;return;}
+        if(size-paceAnchor>=PACE_MIN_GAIN){
+            // Never use an apparent one-frame OCR jump as evidence of a good route.
+            if(now-paceAnchorAt>=650){productiveUntil=now+PRODUCTIVE_HOLD_MS;}
+            paceAnchor=size;paceAnchorAt=now;
+        }
+    }
     private static final long SIZE_FRESH_MS=3200;
     private static final int OCR_W=195, OCR_H=26;
     private static final double OPEN_RISK=.36;
@@ -97,7 +112,7 @@ public class MacroService extends AccessibilityService {
         previous=null;moved=false;steerValid=false;stuck=0;lastLane=-1;
         escapeStage=0;escapeSide=1;searchSide=1;emptyFrames=0;lastSteer=0;
         progressAnchor=-1;progressSamples=0;barPending=-1;lastGrowth=SystemClock.elapsedRealtime();
-        escapeGraceUntil=0;escapeCount=0;lastRouteTurn=0; measuredSize=frameSize=pendingSize=-1; sizeSeenAt=0; Arrays.fill(blockedUntil,0L);
+        escapeGraceUntil=0;escapeCount=0;lastRouteTurn=0; measuredSize=frameSize=pendingSize=-1; sizeSeenAt=0; paceAnchor=-1; paceAnchorAt=productiveUntil=0; Arrays.fill(blockedUntil,0L);
     }
     @Override protected void onServiceConnected(){
         super.onServiceConnected();connected=false;h.removeCallbacks(overlayMonitor);
@@ -413,7 +428,7 @@ public class MacroService extends AccessibilityService {
         }
         pendingSize=-1;
         if(measuredSize<0||frameSize>measuredSize){lastGrowth=now;escapeCount=0;}
-        measuredSize=frameSize;sizeSeenAt=now;
+        measuredSize=frameSize;sizeSeenAt=now;updatePace(frameSize,now);
     }
     private double growthStage(long elapsed){
         long now=SystemClock.elapsedRealtime();
@@ -644,8 +659,14 @@ public class MacroService extends AccessibilityService {
             score+=.19*Math.min(s.far[j]+.5*s.near[j],16)*(1-s.risk[j])*(1-s.risk[lane]);
         }
         float d=(float)(s.weighted[lane]/s.loot[lane]);
-        score*=1-.24*Math.abs(d);
+        score*=1-.30*Math.abs(d);
         if(steerValid&&Math.abs(d-lastSteer)<.32f)score*=1.13;
+        // Small preference for continuing a proven safe direction. Risk limits
+        // and blocked lanes are checked above, so progress never overrides safety.
+        if(productive(now)&&s.risk[lane]<.36){
+            if(steerValid&&Math.abs(d-lastSteer)<.33f)score*=1.25;
+            if(Math.abs(d)<.35f)score*=1.12;
+        }
         return score;
     }
     private Target chooseTarget(Scene s,long now){
@@ -663,7 +684,8 @@ public class MacroService extends AccessibilityService {
         if(t==null||Math.abs(t.direction)<.65f||now-lastRouteTurn<3000)return false;
         int center=LANES/2;
         double ahead=Math.max(routeScore(s,center,now),Math.max(routeScore(s,center-1,now),routeScore(s,center+1,now)));
-        return s.risk[t.lane]<.48&&s.farCount[t.lane]>=3&&t.score>Math.max(7,ahead*TURN_ROUTE_GAIN);
+        double gain=productive(now)&&s.risk[center]<.48?2.45:TURN_ROUTE_GAIN;
+        return s.risk[t.lane]<.48&&s.farCount[t.lane]>=3&&t.score>Math.max(7,ahead*gain);
     }
     private double sideValue(Scene s,int side){
         double score=0;
@@ -709,14 +731,14 @@ public class MacroService extends AccessibilityService {
             cameraSweep(escapeSide,TURN_MS,.22f);return;
         }
         double growth=growthStage(age());
-        long stallLimit=growth<.20?EARLY_STALL_MS:growth<.62?MID_STALL_MS:2200;
+        long stallLimit=growth<.20?EARLY_STALL_MS:growth<.62?MID_STALL_MS:2600;
         boolean stalled=progressSamples>=3&&now-lastGrowth>=stallLimit;
         boolean blocked=lastLane>=0&&scene.risk[lastLane]>=.90;
         boolean nearHazard=blocked&&now-lastGrowth>=1250;
         // Do not continue pushing a high-risk direction merely because another target exists.
         if(now>=escapeGraceUntil&&(stuck>=2||stalled||nearHazard||(blocked&&target==null))){
             if(lastLane>=0)blockedUntil[lastLane]=now+TARGET_BLOCK_MS;
-            escapeCount++;
+            escapeCount++; productiveUntil=0; paceAnchor=-1;
             int side=openSide(scene);
             // Repeated failed escapes: alternate instead of oscillating at a wall.
             escapeSide=escapeCount>=2?-escapeSide:side;
@@ -752,10 +774,16 @@ public class MacroService extends AccessibilityService {
         if(scene.risk[LANES/2]>=.78&&Math.abs(d)>.45f){joystick(d<0?-1f:1f,-.15f,570);return;}
         // Commit longer only on a centered, low-risk, loot-rich route. Turn more
         // frequently on uncertain routes, and use short pulses near the boundary.
-        long duration=scene.risk[lastLane]<OPEN_RISK&&Math.abs(d)<.50f&&target.score>=4?MOVE_MS:
-                scene.risk[lastLane]<.48&&Math.abs(d)<.72f&&target.score>=7?850:(growth<.20?500:620);
-        // Shorter corrections if the path is uncertain; preserve fast forward runs on open ground.
-        joystick(d,Math.abs(d)>.70f?-.58f:-1f,duration);
+        long duration=movementDuration(scene.risk[lastLane],d,target.score,productive(now));
+        joystick(d,Math.abs(d)>.70f?-.70f:-1f,duration);
+    }
+    /** Reduce release/reacquire overhead on ordinary safe routes. Preserve the
+     * V0.11 maximum gesture duration and short corrections near obstacles. */
+    private static long movementDuration(double risk,float d,double score,boolean productive){
+        if(risk<OPEN_RISK&&Math.abs(d)<.55f&&score>=4)return MOVE_MS;
+        if(risk<.48&&Math.abs(d)<.75f&&score>=3)return productive?1050:900;
+        if(risk<.58&&Math.abs(d)<.85f)return 740;
+        return 500;
     }
     private double motion(int[] a,int[] b){
         double[] changes=new double[8];int index=0;
