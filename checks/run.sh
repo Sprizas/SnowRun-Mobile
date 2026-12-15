@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Run from any directory with Java 17 and Android SDK 35. No emulator required.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+jar="$sdk/platforms/android-35/android.jar"
+if [[ ! -f "$jar" ]]; then
+    echo "Set ANDROID_HOME to an SDK with platform 35." >&2
+    exit 1
+fi
+classes=$(mktemp -d)
+trap 'rm -rf "$classes"' EXIT
+javac --release 17 -cp "$jar" -d "$classes" app/src/main/java/com/snowrun/mobile/*.java checks/RunEngineChecks.java
+java -Djava.awt.headless=true -cp "$classes" com.snowrun.mobile.RunEngineChecks "$@"

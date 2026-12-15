@@ -1,0 +1,448 @@
+package com.snowrun.mobile;
+
+import static com.snowrun.mobile.RunEngine.*;
+import static com.snowrun.mobile.RunEngine.Kind.*;
+
+import java.awt.image.BufferedImage;
+import java.io.File;
+import java.io.IOException;
+import java.util.Arrays;
+
+import javax.imageio.ImageIO;
+
+/** Exercises production decisions using real button assets and synthetic playfields. */
+public final class RunEngineChecks {
+    private static Template start, menu, running, lobby;
+    private static final long T = 10_000;
+    private static final int RED = 0xffe62831;
+    private static int assertions;
+
+    static Template asset(String name) throws IOException {
+        BufferedImage im = ImageIO.read(new File("app/src/main/assets/" + name + ".png"));
+        int w = im.getWidth(), h = im.getHeight();
+        return new Template(w, h, im.getRGB(0, 0, w, h, null, 0, w));
+    }
+
+    static int[] frame(int color) {
+        int[] p = new int[WIDTH * HEIGHT];
+        Arrays.fill(p, color);
+        return p;
+    }
+
+    static void paste(int[] p, Template template, int x, int y) {
+        for (int j = 0; j < template.h; j++)
+            System.arraycopy(template.p, j * template.w, p, (y + j) * WIDTH + x, template.w);
+    }
+
+    static void rect(int[] p, int x, int y, int w, int h, int color) {
+        for (int j = y; j < y + h; j++) Arrays.fill(p, j * WIDTH + x, j * WIDTH + x + w, color);
+    }
+
+    static int[] arena(int bg) {
+        int[] p = frame(bg);
+        paste(p, running, 408, 65);
+        return p;
+    }
+
+    static int[] entrance() {
+        int[] p = frame(0xfffafafa);
+        paste(p, start, 305, 212);
+        paste(p, menu, 261, 66);
+        return p;
+    }
+
+    static RunEngine fresh() {
+        return new RunEngine(start, menu, running, lobby, T - 5000);
+    }
+
+    static void check(boolean ok, String message) {
+        assertions++;
+        if (!ok) throw new AssertionError(message);
+    }
+
+    static Action expect(Action a, Kind k) {
+        check(a.kind == k, "Expected " + k + ", got " + a.kind + " " + a.reason);
+        return a;
+    }
+
+    static RunEngine ready() {
+        RunEngine e = fresh();
+        Action tap = expect(e.step(entrance(), -1, T - 4000), TAP);
+        check(
+                Math.abs(tap.x * WIDTH - 337.5) < .01 && Math.abs(tap.y * HEIGHT - 224) < .01,
+                "Start center");
+        Action wait = expect(e.step(arena(-1), -1, T - 3000), WAIT);
+        check(wait.ms == 3000 && e.state == State.COUNTDOWN, "Countdown after detection");
+        expect(e.step(arena(-1), -1, T - 1), WAIT);
+        return e;
+    }
+
+    static void lifecycle() {
+        int[] blank = frame(-1), partial = frame(-1);
+        paste(partial, start, 305, 212);
+        RunEngine e = fresh();
+        check(expect(e.step(blank, -1, T), MOVE).y == 1, "Walk backward");
+        expect(e.step(partial, -1, T + 700), WAIT);
+        expect(e.step(blank, -1, T + 1200), WAIT);
+        expect(e.step(entrance(), -1, T + 1600), TAP);
+        expect(e.step(blank, -1, T + 2000), WAIT);
+        expect(e.step(blank, -1, T + 22000), STOP);
+        expect(fresh().step(arena(-1), -1, T), STOP);
+        expect(fresh().step(blank, -1, T + 8000), STOP);
+
+        e = ready();
+        int[] run = arena(-1);
+        expect(e.step(run, -1, T), MOVE);
+        check(e.state == State.RUN, "Entered run");
+        long offset = 0;
+        for (int misses : new int[] {4, 8}) {
+            for (int i = 1; i <= misses; i++) expect(e.step(blank, -1, T + offset + i * 500), WAIT);
+            check(e.state == (misses == 4 ? State.RETURN : State.REWARDS), "HUD loss");
+            offset += misses * 500 + 400;
+            expect(e.step(run, -1, T + offset), MOVE);
+            check(e.state == State.RUN, "Reacquired same run");
+        }
+        int[] shifted = frame(-1);
+        paste(shifted, running, 425, 66);
+        expect(e.step(shifted, -1, T + 89_500), MOVE);
+        expect(e.step(shifted, -1, T + 100_100), WAIT);
+        check(e.state == State.RETURN, "Reacquisition preserved original guard time");
+
+        e = ready();
+        expect(e.step(run, -1, T), MOVE);
+        int[] back = frame(-1);
+        paste(back, lobby, 370, 242);
+        for (int j = 0; j < 8; j++) expect(e.step(blank, -1, T + 90000 + j * 500), WAIT);
+        check(e.state == State.REWARDS, "Wait for reward dismissal");
+        expect(e.step(back, -1, T + 97000), WAIT);
+        expect(e.step(blank, -1, T + 101000), WAIT);
+        check(e.state == State.REWARDS, "No unconfirmed lobby entry");
+        expect(e.step(back, -1, T + 102000), WAIT);
+        check(e.state == State.APPROACH, "Confirmed lobby");
+        expect(e.step(back, -1, T + 102500), MOVE);
+        expect(e.step(back, -1, T + 103200), WAIT);
+        expect(e.step(entrance(), -1, T + 104000), TAP);
+        expect(e.step(run, -1, T + 105000), WAIT);
+        expect(e.step(run, -1, T + 108000), MOVE);
+        check(e.state == State.RUN, "Second run");
+    }
+
+    static void recovery() {
+        RunEngine e = ready();
+        int[] still = arena(0xffbfbfbf);
+        rect(still, 334, 115, 10, 10, RED);
+        expect(e.step(still, -1, T), MOVE);
+        expect(e.step(still, -1, T + 1200), MOVE);
+        Action retreat = expect(e.step(still, -1, T + 1900), MOVE);
+        check(retreat.y > 0 && retreat.ms <= 500, "Recover after two motionless advances");
+        expect(e.step(still, -1, T + 2400), TURN);
+        Action avoid = expect(e.step(still, -1, T + 2900), MOVE);
+        check(Math.abs(avoid.x) > .2, "Do not retry failed center in the same view");
+
+        e = ready();
+        for (int j = 0; j < 8; j++) {
+            Action a = expect(e.step(still, 100 + j * 12, T + j * 900), MOVE);
+            check(a.y < 0, "Rising size prevents false retreat");
+        }
+        e = ready();
+        Action last = null;
+        for (int j = 0; j <= 5; j++) {
+            int[] p = arena(j % 2 == 0 ? -1 : 0xffdedede);
+            rect(p, 334, 115, 10, 10, RED);
+            rect(p, 414, 115, 8, 8, RED);
+            last = expect(e.step(p, 150, T + j * 900), MOVE);
+            check(last.y < 0, "Dry moving route should not back up");
+        }
+        check(last.x > .2, "Skip dry center while still moving");
+        check(readSizePixels(new int[OCR_W * OCR_H]) == -1, "Ignore unreadable HUD");
+    }
+
+    static void routes() {
+        int[] p = arena(-1);
+        // One pickup on the right, two close pickups on opposite sides of a
+        // lane boundary on the left. The two left candidates are reachable together.
+        rect(p, 414, 135, 10, 10, RED);
+        rect(p, 200, 135, 10, 10, RED);
+        rect(p, 216, 135, 10, 10, RED);
+        check(expect(ready().step(p, -1, T), MOVE).x < -.3, "Cluster across lanes");
+
+        p = arena(-1);
+        rect(p, 245, 139, 10, 10, RED);
+        rect(p, 420, 139, 10, 10, RED);
+        rect(p, 426, 102, 10, 10, RED);
+        check(expect(ready().step(p, -1, T), MOVE).x > .2, "Prefer aligned second pickup");
+
+        p = arena(-1);
+        rect(p, 236, 130, 18, 12, RED);
+        rect(p, 242, 130, 6, 12, 0xff20dc23);
+        rect(p, 412, 130, 10, 10, RED);
+        rect(p, 426, 130, 10, 10, RED);
+        check(expect(ready().step(p, -1, T), MOVE).x > .2, "Merge touching ribbons");
+
+        p = arena(-1);
+        rect(p, 236, 120, 10, 10, RED);
+        rect(p, 400, 98, 36, 36, 0xff10bbfe);
+        check(expect(ready().step(p, -1, T), MOVE).x < -.2, "Oversized at spawn");
+        RunEngine e = ready();
+        expect(e.step(arena(0xffdddddd), 800, T), MOVE);
+        check(expect(e.step(p, 815, T + 900), MOVE).x > .2, "Eligible estimate changes with size");
+
+        e = ready();
+        expect(e.step(arena(-1), 890, T), MOVE);
+        expect(e.step(arena(0xffdddddd), 900, T + 900), MOVE);
+        p = arena(-1);
+        rect(p, 340, 140, 16, 16, 0xff10bbfe);
+        rect(p, 240, 136, 10, 10, 0xffdee9f3);
+        check(
+                expect(e.step(p, -1, T + 5000), MOVE).x < -.2,
+                "Preserve large mask after OCR loss and allow pale snow");
+
+        p = arena(-1);
+        rect(p, 546, 110, 10, 10, RED);
+        rect(p, 560, 110, 10, 10, RED);
+        rect(p, 574, 110, 10, 10, RED);
+        rect(p, 588, 110, 10, 10, RED);
+        e = ready();
+        check(expect(e.step(p, -1, T), MOVE).x > .65, "No single-frame peripheral sweep");
+        expect(e.step(p, -1, T + 800), TURN);
+        e = ready();
+        expect(e.step(p, -1, T), MOVE);
+        expect(e.step(p, -1, T + 87000), MOVE);
+
+        p = arena(-1);
+        rect(p, 10, 88, 658, 104, 0xff8292ad);
+        e = ready();
+        expect(e.step(p, -1, T), TURN);
+        check(expect(e.step(p, -1, T + 400), MOVE).y > 0, "Avoid endless turns when hemmed in");
+
+        p = arena(-1);
+        rect(p, 42, 52, 134, 98, 0xffad25de);
+        rect(p, 110, 155, 12, 12, RED);
+        rect(p, 426, 110, 8, 8, RED);
+        check(expect(ready().step(p, -1, T), MOVE).x > .2, "Giant present blocks lower fragments");
+    }
+
+    static void continuousRun() {
+        RunEngine e = ready();
+        int[] a = arena(0xffdddddd), b = arena(-1);
+        rect(a, 332, 104, 12, 12, RED);
+        rect(b, 342, 108, 12, 12, RED);
+        for (int j = 0; j <= 100; j++) {
+            Action action = expect(e.step(j % 2 == 0 ? a : b, j * 9, T + j * 900L), MOVE);
+            check(action.y < 0 && action.ms <= 1100, "Bounded movement through 90 seconds");
+        }
+        check(e.state == State.RUN, "Stop on HUD loss, not an early timeout");
+        expect(e.step(frame(-1), -1, T + 91_000), WAIT);
+    }
+
+    // Round-trip a few clean labels through the production glyph segmenter.
+    // These glyphs come from the app. This tests parsing, not real OCR accuracy.
+    static void hud() throws Exception {
+        var field = RunEngine.class.getDeclaredField("GLYPHS");
+        field.setAccessible(true);
+        int[][][] templates = (int[][][]) field.get(null);
+        for (int size : new int[] {0, 42, 591, 608, 811, 850, 937, 1000}) {
+            String label = "Size:" + size + "cm";
+            int[] p = new int[OCR_W * OCR_H];
+            for (int i = 0; i < label.length(); i++) {
+                int[] glyph = templates["Size:cm0123456789".indexOf(label.charAt(i))][0];
+                for (int y = 0; y < 16; y++)
+                    for (int x = 0; x < 12; x++)
+                        if ((glyph[y] & (1 << (11 - x))) != 0)
+                            p[(y + 4) * OCR_W + 8 + i * 16 + x] = -1;
+            }
+            check(readSizePixels(p) == size, "Parse HUD " + label);
+            for (int j = 0; j < p.length; j++) if (p[j] == -1) p[j] = 0xffb7b7b7;
+            check(readSizePixels(p) == size, "Parse dim glyphs " + label);
+            Arrays.fill(p, 0xffb7b7b7);
+            check(readSizePixels(p) == -1, "Reject uniform background");
+        }
+    }
+
+    static void clutter() {
+        RunEngine e = ready();
+        int[] blank = arena(-1);
+        expect(e.step(blank, -1, T), MOVE);
+        expect(e.step(blank, -1, T + 700), MOVE);
+        expect(e.step(blank, -1, T + 1400), TURN);
+
+        int[] p = arena(-1);
+        rect(p, 144, 95, 55, 74, 0xff8292ad);
+        rect(p, 84, 134, 10, 10, RED);
+        rect(p, 96, 134, 10, 10, RED);
+        rect(p, 96, 106, 10, 10, RED);
+        rect(p, 420, 134, 10, 10, RED);
+        check(expect(ready().step(p, -1, T), MOVE).x > 0, "Avoid crossing a cliff for a group");
+
+        // Saturate all seven candidate buckets, including both scan edges.
+        e = ready();
+        for (int j = 0; j < 20; j++) {
+            int[] noisy = arena(j % 2 == 0 ? -1 : 0xffdedede);
+            for (int y = 88; y < 190; y += 10)
+                for (int x = 38; x < WIDTH - 38; x += 10) rect(noisy, x, y, 4 + j % 4, 6, RED);
+            Action a = e.step(noisy, j * 10, T + 800L * j);
+            check(
+                    (a.kind == MOVE || a.kind == TURN)
+                            && Math.abs(a.x) <= 1
+                            && Math.abs(a.y) <= 1
+                            && a.ms > 0
+                            && a.ms <= 1100,
+                    "Bounded decision under clutter");
+        }
+    }
+
+    static RunEngine largeBall() {
+        RunEngine e = ready();
+        expect(e.step(arena(-1), 510, T), MOVE);
+        expect(e.step(arena(0xffdddddd), 520, T + 900), MOVE);
+        return e;
+    }
+
+    static void lateRun() {
+        // Approximate the attached cyan block seen at 1:07. Its upper face
+        // extends above the old row 142 cutoff. A free gift is on the right.
+        int[] p = arena(-1);
+        rect(p, 320, 104, 78, 64, 0xff28cdef);
+        rect(p, 466, 115, 10, 10, RED);
+        Action a = expect(largeBall().step(p, 526, T + 1800), MOVE);
+        check(a.y < -.65 && a.x > .25, "Attached ice must not force a turn or sidestep");
+
+        // A group above the timer remains visible when the ball covers the foreground.
+        // Gold particles, chat art and the pet row must not win the route.
+        p = arena(-1);
+        rect(p, 180, 34, 24, 14, RED);
+        rect(p, 274, 96, 14, 14, 0xffffce30);
+        rect(p, 211, 199, 26, 22, RED);
+        rect(p, 411, 32, 10, 10, RED);
+        rect(p, 426, 34, 10, 10, RED);
+        check(expect(largeBall().step(p, 524, T + 1800), MOVE).x > .2, "Look above the HUD");
+
+        // Keep the independent wall and boundary cues, even at large sizes.
+        for (int color : new int[] {0xff8292ad, 0xffad25de}) {
+            p = arena(-1);
+            rect(p, 290, 4, 100, 160, color);
+            paste(p, running, 408, 65);
+            rect(p, 566, 114, 12, 12, RED);
+            check(
+                    expect(largeBall().step(p, 526, T + 1800), TURN).x > 0,
+                    "Do not ignore a real wall or giant present");
+        }
+
+        // A brief flash on the opposite edge should not reverse a productive route.
+        RunEngine e = largeBall();
+        p = arena(-1);
+        rect(p, 520, 138, 12, 12, RED);
+        check(expect(e.step(p, 530, T + 1800), MOVE).x > .5, "First side target");
+        p = arena(0xffdddddd);
+        rect(p, 144, 138, 12, 12, RED);
+        check(expect(e.step(p, 540, T + 2700), MOVE).x == 0, "Check a large reversal once");
+        check(expect(e.step(p, 550, T + 3600), MOVE).x < -.5, "Follow persistent opposite target");
+    }
+
+    static void callbackWatch() {
+        CallbackWatch w = new CallbackWatch();
+        long old = w.begin(false);
+        check(w.expire() == CallbackWatch.Result.CAPTURE_FAILED, "Missing screenshot");
+        long fresh = w.begin(false);
+        check(!w.complete(old) && w.complete(fresh), "Reject a stale screenshot");
+        check(!w.complete(fresh), "One completion per callback");
+        check(w.expire() == CallbackWatch.Result.NONE, "Disarmed after delivery");
+        old = w.begin(true);
+        check(w.expire() == CallbackWatch.Result.RESCAN, "Rescan after a missed completion");
+        fresh = w.begin(false);
+        check(!w.complete(old) && w.complete(fresh), "Stale gesture cannot finish a screenshot");
+        w.begin(true);
+        check(w.expire() == CallbackWatch.Result.RESCAN, "Second lost gesture");
+        w.begin(true);
+        check(w.expire() == CallbackWatch.Result.STOP, "Stop after three lost gestures");
+        w.reset();
+        old = w.begin(true);
+        w.reset();
+        check(w.expire() == CallbackWatch.Result.NONE, "STOP invalidates the timer");
+        fresh = w.begin(true);
+        check(!w.complete(old) && w.complete(fresh), "Rapid STOP and START");
+        for (int i = 0; i < 4; i++) {
+            w.begin(true);
+            check(w.expire() == CallbackWatch.Result.RESCAN, "Isolated gesture timeout");
+            check(w.complete(w.begin(true)), "Successful gesture clears failure count");
+        }
+    }
+
+    static int[] scenery(int shade, int offset, int bands) {
+        int[] p = arena(shade);
+        for (int x0 : new int[] {26, 126, 456, 556}) {
+            if (bands-- <= 0) break;
+            for (int x = x0; x < x0 + 80; x += 15) {
+                rect(p, x + offset, 103, 3, 60, 0xff222222);
+                rect(p, x + offset + 3, 103, 3, 60, -1);
+            }
+        }
+        rect(p, 448, 106, 8, 8, RED);
+        return p;
+    }
+
+    static void fountain() {
+        int[] a = scenery(-1, 0, 4), b = scenery(0xffdedede, 0, 4);
+        check(fixedScenery(a, b) && fixedScenery(b, a), "Scenery stays fixed during animation");
+        check(!fixedScenery(a, scenery(-1, 6, 4)), "Moving edges");
+        check(!fixedScenery(a, scenery(-1, 0, 1)), "One edge band is insufficient");
+        check(!fixedScenery(arena(-1), arena(-1)), "Featureless snow has no edges");
+        RunEngine e = ready();
+        expect(e.step(a, 801, T), MOVE);
+        expect(e.step(b, 811, T + 900), MOVE);
+        check(expect(e.step(a, 811, T + 1800), MOVE).y < 0, "One stationary view");
+        Action retreat = expect(e.step(b, 811, T + 2700), MOVE);
+        check(retreat.y > 0 && retreat.ms == 420, "Recover while effects animate");
+        expect(e.step(a, 811, T + 3300), TURN);
+        e = ready();
+        for (int i = 0; i < 7; i++) {
+            check(
+                    expect(e.step(i % 2 == 0 ? a : b, 780 + 8 * i, T + 900L * i), MOVE).y < 0,
+                    "Growth suppresses false recovery");
+        }
+
+        // A cyan word with a dark blue outline overlaps the left of the timer.
+        // A real pickup remains visible on the right.
+        int[] p = arena(-1);
+        rect(p, 200, 66, 100, 60, 0xff0854c8);
+        rect(p, 206, 84, 80, 26, 0xff17c8fc);
+        rect(p, 458, 112, 14, 14, RED);
+        Action head = expect(largeBall().step(p, 526, T + 1800), MOVE);
+        check(head.y < -.65 && head.x > .2, "A blue banner should not force a sideways move");
+        p = arena(-1);
+        rect(p, 208, 130, 12, 44, 0xff8c3511);
+        check(expect(largeBall().step(p, 527, T + 1800), MOVE).x == 0, "Skip thin dark trunk");
+        rect(p, 208, 130, 12, 44, 0xffec8b26);
+        check(expect(largeBall().step(p, 527, T + 1800), MOVE).x < 0, "Keep bright orange pickups");
+
+        // A new obstruction in a moving view can force steering, but one
+        // obscured size reading is insufficient reason to back up.
+        e = ready();
+        p = arena(-1);
+        rect(p, 332, 105, 12, 12, RED);
+        expect(e.step(p, -1, T), MOVE);
+        p = arena(0xffdedede);
+        rect(p, 290, 92, 100, 90, 0xff8292ad);
+        rect(p, 496, 130, 12, 12, RED);
+        Action avoid = e.step(p, -1, T + 1600);
+        check(avoid.kind == TURN || (avoid.kind == MOVE && avoid.y < 0), "No premature retreat");
+    }
+
+    public static void main(String[] args) throws Exception {
+        start = asset("start");
+        menu = asset("menu");
+        running = asset("running");
+        lobby = asset("lobby");
+        lifecycle();
+        recovery();
+        routes();
+        continuousRun();
+        hud();
+        clutter();
+        lateRun();
+        callbackWatch();
+        fountain();
+        System.out.println(
+                "Passed " + assertions + " assertions on synthetic frames and UI templates.");
+    }
+}
