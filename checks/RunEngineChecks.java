@@ -219,7 +219,9 @@ public final class RunEngineChecks {
         rect(p, 42, 52, 134, 98, 0xffad25de);
         rect(p, 110, 155, 12, 12, RED);
         rect(p, 426, 110, 8, 8, RED);
-        check(expect(ready().step(p, -1, T), MOVE).x > .2, "Giant present blocks lower fragments");
+        check(
+                expect(ready().step(p, -1, T), MOVE).x > .2,
+                "Prefer the higher-quality right pickup beside a large present");
     }
 
     static void continuousRun() {
@@ -317,15 +319,19 @@ public final class RunEngineChecks {
         rect(p, 426, 34, 10, 10, RED);
         check(expect(largeBall().step(p, 524, T + 1800), MOVE).x > .2, "Look above the HUD");
 
-        // Keep the independent wall and boundary cues, even at large sizes.
+        // A cliff still redirects motion. An oversized gift can be crossed.
         for (int color : new int[] {0xff8292ad, 0xffad25de}) {
             p = arena(-1);
             rect(p, 290, 4, 100, 160, color);
             paste(p, running, 408, 65);
             rect(p, 566, 114, 12, 12, RED);
-            check(
-                    expect(largeBall().step(p, 526, T + 1800), TURN).x > 0,
-                    "Do not ignore a real wall or giant present");
+            Action result = largeBall().step(p, 526, T + 1800);
+            if (color == 0xff8292ad)
+                check(expect(result, TURN).x > 0, "A real wall still redirects the route");
+            else
+                check(
+                        expect(result, MOVE).y < 0,
+                        "Pass through a large present without a wall turn");
         }
 
         // A brief flash on the opposite edge should not reverse a productive route.
@@ -514,6 +520,214 @@ public final class RunEngineChecks {
         check(reader.read(new int[1]) == -1, "Reject wrong OCR dimensions");
     }
 
+    static RunEngine ready(Mode mode) {
+        RunEngine e = new RunEngine(start, menu, running, lobby, T - 5000, mode, 70, 100);
+        expect(e.step(entrance(), -1, T - 4000), TAP);
+        expect(e.step(arena(-1), -1, T - 3000), WAIT);
+        return e;
+    }
+
+    static int[] fixture(String name) throws IOException {
+        BufferedImage im = ImageIO.read(new File("checks/fixtures/" + name + ".png"));
+        return im.getRGB(0, 0, im.getWidth(), im.getHeight(), null, 0, im.getWidth());
+    }
+
+    static void scoreReading() throws Exception {
+        GameHud reader =
+                new GameHud(
+                        new GameHud.Patterns(
+                                new java.io.FileInputStream("app/src/main/assets/hud.txt")));
+        for (int score : new int[] {29447, 24512, 23205, 21112, 13132, 16584, 216584}) {
+            int[] p = fixture((score > 200000 ? "synthetic" : "") + score);
+            long read = reader.score(p);
+            check(read == score, "Read points " + score + " got " + read);
+            int seconds = reader.seconds(p);
+            check(
+                    seconds == (score == 16584 || score == 216584 ? 20 : 0),
+                    "Clock on score " + score + " got " + seconds);
+            Arrays.fill(p, -1);
+            check(reader.score(p) == -1 && reader.seconds(p) == -1, "No stale readings");
+        }
+        check(reader.score(new int[0]) < 0 && reader.seconds(new int[0]) < 0, "Bad HUD dimensions");
+        for (int size : new int[] {1000, 1001})
+            check(readSizePixels(fixture("size" + size)) == size, "Comma in size " + size);
+    }
+
+    static void circle() {
+        check(Mode.parse(null) == Mode.SMART && Mode.parse("bad") == Mode.SMART, "Safe default");
+        CirclePlan plan = new CirclePlan(70, 100);
+        plan.reset();
+        long inward = 0;
+        float quarter = 0;
+        for (int n = 0; n < 4; n++) {
+            CirclePlan.Leg leg = plan.next(0, false, 0, 0, false, false, 1000);
+            if (n < 2) {
+                inward += leg.ms;
+                check(leg.yaw == 0, "Inward walk");
+            } else {
+                quarter += leg.yaw;
+                check(leg.ms == 675, "Gradual turn");
+            }
+        }
+        check(inward == 1850 && Math.abs(quarter - .30) < .001, "AHK entry geometry");
+        int pulses = 0;
+        long lap = 0;
+        for (int i = 0; i < 24; i++) {
+            CirclePlan.Leg leg = plan.next(0, false, 0, 0, false, false, 1000);
+            if (leg.yaw < 0) pulses++;
+            lap += leg.ms;
+        }
+        check(pulses == 12 && Math.abs(lap - 19792) < 30, "Twelve counterturns in one nominal lap");
+        check(
+                plan.next(1, false, 0, 0, false, false, 1000).ms > 850,
+                "More clearance at larger sizes");
+        for (Mode mode : new Mode[] {Mode.CIRCLE, Mode.HYBRID}) {
+            RunEngine e = ready(mode);
+            for (int i = 0; i < 7; i++) {
+                int[] p = arena(i % 2 == 0 ? -1 : 0xffe8e8e8);
+                Action a = expect(e.step(p, i * 12, 90 - i, i * 113, T + i * 960L), MOVE);
+                check(
+                        a.ms > 0 && a.ms <= 1000 && a.y < 0 && Math.abs(a.yaw) <= .25,
+                        "Bounded running gestures");
+                if (i == 2 || i == 3) check(a.yaw > 0, "Turn right while moving");
+                if (i == 4) check(a.yaw < 0, "Curve back left");
+                check(
+                        cameraEnd(a.yaw) >= .36f && cameraEnd(-a.yaw) <= .94f,
+                        "Bounded camera endpoints");
+            }
+            int[] wall = arena(-1);
+            rect(wall, 292, 91, 92, 90, 0xff8292ad);
+            Action turn = expect(ready(mode).step(wall, 15, T), MOVE);
+            check(turn.x != 0 && turn.yaw != 0, "Steer and rotate together at a real cliff");
+            int[] cluster = arena(-1);
+            for (int x : new int[] {453, 472, 490})
+                for (int y : new int[] {104, 136}) rect(cluster, x, y, 10, 10, RED);
+            Action guided = ready(mode).step(cluster, 0, T);
+            check(
+                    mode == Mode.CIRCLE ? guided.x == 0 : guided.x > 0,
+                    "Hybrid can intercept a cluster");
+            e = ready(mode);
+            int[] still = scenery(-1, 0, 4);
+            for (int i = 0; i < 2; i++) expect(e.step(still, -1, T + i * 900), MOVE);
+            Action retreat = expect(e.step(still, -1, T + 1800), MOVE);
+            check(retreat.y > 0 && retreat.yaw != 0, "Two quiet advances cause a moving recovery");
+        }
+        // Traversable objects must neither become targets nor block a pickup
+        // farther down the same line. Test all three navigation policies.
+        for (Mode mode : Mode.values())
+            for (int c : new int[] {0xffad25de, RED, 0xff2bcef4, 0xff8c3511}) {
+                int[] p = arena(-1);
+                rect(p, 276, 121, 126, 60, c);
+                rect(p, 332, 96, 10, 10, RED);
+                Action a = expect(ready(mode).step(p, -1, T), MOVE);
+                check(
+                        a.y < -.8 && Math.abs(a.x) < .10 && a.yaw == 0,
+                        "Through oversized item " + mode);
+            }
+    }
+
+    static void telemetry() {
+        RunTelemetry t = new RunTelemetry();
+        t.reset(T);
+        t.update(T, 90, 0);
+        t.update(T + 900, 90, 300);
+        t.update(T + 1800, 89, 500);
+        check(t.earning(T + 1800), "Score growth");
+        t.update(T + 2700, 88, 500);
+        t.update(T + 3600, 87, 500);
+        check(t.slow(T + 3600), "Score plateau");
+        t.update(T + 7000, 83, -1);
+        check(!t.slow(T + 7000), "Unknown score cannot prove a dry route");
+        t.update(T + 75_000, 15, 230010);
+        t.update(T + 76_000, 19, 230020);
+        check(t.routeTime(T + 76_000) == 71000, "Time bonus restores planning horizon");
+        t.update(T + 77_000, 23, 230030);
+        t.update(T + 78_000, 27, 230040);
+        t.update(T + 101_000, 4, 930050);
+        check(!t.expired(T + 101_000), "Active clock extends a run beyond 100 seconds");
+        t.update(T + 105000, 0, 930055);
+        t.update(T + 105540, 0, 930061);
+        t.update(T + 105675, 0, 3055);
+        RunTelemetry.Result rr = t.finish(Mode.CIRCLE);
+        check(
+                rr.atZero
+                        && rr.score == 930061
+                        && rr.mode == Mode.CIRCLE
+                        && rr.durationMs == 105675,
+                "Last score after zero");
+        check(t.finish(Mode.CIRCLE) == null, "No duplicated result");
+        t.reset(T);
+        t.update(T, 90, 0);
+        t.update(T + 101_000, 90, -1);
+        check(t.expired(T + 101_000), "Frozen clock cannot extend navigation");
+        t.reset(T);
+        t.update(T + 89000, 1, 71000);
+        rr = t.finish(Mode.SMART);
+        check(!rr.atZero && rr.score == 71000, "Early reads are estimates");
+        t.reset(T);
+        rr = t.finish(Mode.HYBRID);
+        check(!rr.atZero && rr.score < 0, "An unreadable score is not a zero-point run");
+        t.reset(T);
+        t.update(T + 45_000, 0, 100);
+        check(!t.atZero(), "Reject an implausible early zero");
+    }
+
+    static void transitions() {
+        RunEngine e = fresh();
+        expect(e.step(entrance(), -1, T), TAP);
+        expect(e.step(entrance(), -1, T + 1300), WAIT);
+        expect(e.step(entrance(), -1, T + 1500), TAP);
+        expect(e.step(entrance(), -1, T + 3100), TAP);
+        expect(e.step(entrance(), -1, T + 4700), WAIT);
+        int[] p = arena(-1);
+        rect(p, 337, 93, 3, 14, 0xff111111);
+        e = ready(Mode.HYBRID);
+        expect(e.step(p, 0, 90, 0, T), WAIT);
+        rect(p, 331, 93, 14, 14, 0xff8af860);
+        expect(e.step(p, 0, 90, 0, T + 400), MOVE);
+        int[] run = arena(-1);
+        for (int j = 0; j < 4; j++) expect(e.step(frame(-1), -1, T + 5000 + 400 * j), WAIT);
+        check(e.takeResult() == null, "HUD loss alone never logs a run");
+        expect(e.step(run, 23, 84, 41, T + 6800), MOVE);
+        expect(e.step(run, 710, 0, 301005, T + 90600), WAIT);
+        expect(e.step(run, 710, 0, 301117, T + 91000), WAIT);
+        int[] back = frame(-1);
+        paste(back, lobby, 370, 242);
+        for (int j = 0; j < 8; j++) expect(e.step(back, -1, T + 91500 + j * 500L), WAIT);
+        RunTelemetry.Result rr = e.takeResult();
+        check(
+                rr != null && rr.score == 301117 && rr.atZero && rr.mode == Mode.HYBRID,
+                "One result at finish");
+        int[] dim = frame(0xff707070);
+        paste(dim, lobby, 370, 242);
+        expect(e.step(dim, -1, T + 103000), WAIT);
+        check(e.state == State.REWARDS, "Dim rewards hold the loop");
+        expect(e.step(back, -1, T + 104000), WAIT);
+        check(
+                e.state == State.APPROACH && e.takeResult() == null,
+                "Fresh run after rewards, no duplicate");
+        expect(e.step(back, -1, T + 104500), MOVE);
+        expect(e.step(entrance(), -1, T + 105000), TAP);
+        expect(e.step(run, -1, T + 105500), WAIT);
+        Action a = expect(e.step(run, 0, 90, 0, T + 108500), MOVE);
+        check(a.yaw == 0 && a.ms == 925, "New run resets orbit");
+
+        // A star may cover 0:00. A dimmed lobby followed by a fresh empty
+        // ball at 1:30 still starts a new countdown and saves an estimate.
+        e = ready(Mode.CIRCLE);
+        expect(e.step(run, 0, 90, 0, T), MOVE);
+        expect(e.step(run, 800, 1, 125000, T + 89500), MOVE);
+        for (int i = 0; i < 8; i++) expect(e.step(frame(-1), -1, T + 90500 + 500 * i), WAIT);
+        expect(e.step(dim, -1, T + 98000), WAIT);
+        rr = e.takeResult();
+        check(rr != null && !rr.atZero && rr.score == 125000, "Missed zero is only an estimate");
+        expect(e.step(run, 0, 90, 0, T + 110000), WAIT);
+        check(
+                e.state == State.COUNTDOWN && e.takeResult() == null,
+                "Reacquire a new arena after confirmed rewards");
+        expect(e.step(run, 0, 90, 0, T + 113000), MOVE);
+    }
+
     public static void main(String[] args) throws Exception {
         start = asset("start");
         menu = asset("menu");
@@ -530,7 +744,14 @@ public final class RunEngineChecks {
         fountain();
         sparseRoutes();
         readerReuse();
+        circle();
+        telemetry();
+        transitions();
+        scoreReading();
         System.out.println(
-                "Passed " + assertions + " assertions on synthetic frames and UI templates.");
+                "Passed "
+                        + assertions
+                        + " assertions on synthetic fields, UI templates and cropped HUD"
+                        + " fixtures.");
     }
 }

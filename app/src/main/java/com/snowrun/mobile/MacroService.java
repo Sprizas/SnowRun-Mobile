@@ -17,7 +17,7 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run V0.17. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run V0.18. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
     private static final float JOY_X = .214f, JOY_Y = .72f, JOY_RADIUS = .072f;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -26,6 +26,7 @@ public class MacroService extends AccessibilityService {
     private SharedPreferences prefs;
     public static final String OVERLAY_ENABLED = "overlay_enabled";
     private boolean connected = false;
+    private boolean active = false, busy = false;
     private long gestureUntil = 0;
     private final Runnable overlayMonitor =
             new Runnable() {
@@ -44,6 +45,8 @@ public class MacroService extends AccessibilityService {
                     removeOverlay();
                     disableSelf();
                 } else if (OVERLAY_ENABLED.equals(key)) refreshOverlay();
+                else if (MODE_KEY.equals(key) && !active && overlay != null)
+                    overlay.setText(startLabel());
             };
 
     private boolean hasConsent() {
@@ -73,7 +76,7 @@ public class MacroService extends AccessibilityService {
         }
         if (overlay != null || wm == null) return;
         Button button = new Button(this);
-        button.setText("SNOW START 0.17");
+        button.setText(startLabel());
         button.setTextSize(11);
         WindowManager.LayoutParams p =
                 new WindowManager.LayoutParams(
@@ -110,14 +113,23 @@ public class MacroService extends AccessibilityService {
         return true;
     }
 
-    private boolean active = false, busy = false;
-
     private final ExecutorService vision = Executors.newSingleThreadExecutor();
     private final CallbackWatch callbacks = new CallbackWatch();
     private final Runnable alarm = this::callbackExpired;
     private int generation, errors, realW, realH;
     private long nextCapture;
     private Template start, menu, running, lobby;
+    private GameHud.Patterns patterns;
+    private RunHistory history;
+
+    private Mode selected() {
+        return Mode.parse(prefs.getString(MODE_KEY, Mode.SMART.name()));
+    }
+
+    private String startLabel() {
+        return "START 0.18 • " + selected().label;
+    }
+
     private Frames frames;
     private RunEngine.State displayedState;
 
@@ -140,6 +152,8 @@ public class MacroService extends AccessibilityService {
             menu = load("menu");
             running = load("running");
             lobby = load("lobby");
+            patterns = new GameHud.Patterns(getAssets().open("hud.txt"));
+            if (history == null) history = new RunHistory(getApplicationContext());
         } catch (Exception e) {
             stopSelf();
             return;
@@ -193,7 +207,17 @@ public class MacroService extends AccessibilityService {
         errors = 0;
         frames =
                 new Frames(
-                        new RunEngine(start, menu, running, lobby, SystemClock.elapsedRealtime()));
+                        new RunEngine(
+                                start,
+                                menu,
+                                running,
+                                lobby,
+                                SystemClock.elapsedRealtime(),
+                                selected(),
+                                prefs.getInt(RADIUS_KEY, CirclePlan.DEFAULT_RADIUS),
+                                prefs.getInt(GAIN_KEY, CirclePlan.DEFAULT_GAIN)),
+                        patterns,
+                        prefs.getBoolean(REVERSE_KEY, false));
         showState(State.APPROACH);
         schedule(450);
     }
@@ -213,7 +237,8 @@ public class MacroService extends AccessibilityService {
     private void showState(State state) {
         if (state == displayedState) return;
         displayedState = state;
-        if (overlay != null) overlay.setText("STOP • " + state.name());
+        if (overlay != null)
+            overlay.setText("STOP • " + frames.engine.mode.label + " • " + state.name());
     }
 
     private void schedule(long ms) {
@@ -328,6 +353,7 @@ public class MacroService extends AccessibilityService {
             software = hw.copy(Bitmap.Config.ARGB_8888, false);
             Action action = session.analyze(software);
             State state = session.engine.state;
+            RunTelemetry.Result result = session.engine.takeResult();
             h.post(
                     () -> {
                         if (!active || ticket != generation || !permitted()) return;
@@ -336,6 +362,7 @@ public class MacroService extends AccessibilityService {
                         busy = false;
                         errors = 0;
                         showState(state);
+                        if (result != null) history.add(result);
                         try {
                             executeAction(action);
                         } catch (RuntimeException e) {
@@ -363,7 +390,7 @@ public class MacroService extends AccessibilityService {
                 tap(action.x, action.y);
                 break;
             case MOVE:
-                joystick(action.x, action.y, action.ms);
+                joystick(action.x, action.y, action.ms, action.yaw);
                 break;
             case TURN:
                 cameraSweep((int) action.x, action.ms, action.y);
@@ -376,13 +403,21 @@ public class MacroService extends AccessibilityService {
         final int[][] pixels = {new int[WIDTH * HEIGHT], new int[WIDTH * HEIGHT]};
         final int[] hud = new int[OCR_W * OCR_H];
         final SizeReader reader = new SizeReader();
+        final boolean reverse;
+        final GameHud labels;
+        final int[] strip = new int[GameHud.W * GameHud.H];
+        final Bitmap crop = Bitmap.createBitmap(GameHud.W, GameHud.H, Bitmap.Config.ARGB_8888);
+        final Canvas cropCanvas = new Canvas(crop);
+        final Rect sourceRect = new Rect(), hudRect = new Rect(0, 0, GameHud.W, GameHud.H);
         final Bitmap scaled = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
         final Canvas canvas = new Canvas(scaled);
         final Rect dst = new Rect(0, 0, WIDTH, HEIGHT);
         final Paint filter = new Paint(Paint.FILTER_BITMAP_FLAG);
         int next;
 
-        Frames(RunEngine engine) {
+        Frames(RunEngine engine, GameHud.Patterns patterns, boolean reverse) {
+            labels = new GameHud(patterns);
+            this.reverse = reverse;
             this.engine = engine;
         }
 
@@ -391,8 +426,24 @@ public class MacroService extends AccessibilityService {
             int[] p = pixels[next];
             next ^= 1;
             scaled.getPixels(p, 0, WIDTH, 0, 0, WIDTH, HEIGHT);
-            int size = engine.state == State.RUN ? readSize(software) : -1;
-            return engine.step(p, size, SystemClock.elapsedRealtime());
+            int size = -1, seconds = -1;
+            long score = -1;
+            if (engine.needsHud()) {
+                float sx = software.getWidth() / 1280f, sy = software.getHeight() / 576f;
+                sourceRect.set(
+                        Math.round(GameHud.X * sx),
+                        Math.round(GameHud.Y * sy),
+                        Math.round((GameHud.X + GameHud.W) * sx),
+                        Math.round((GameHud.Y + GameHud.H) * sy));
+                cropCanvas.drawBitmap(software, sourceRect, hudRect, filter);
+                crop.getPixels(strip, 0, GameHud.W, 0, 0, GameHud.W, GameHud.H);
+                seconds = labels.seconds(strip);
+                if (engine.state == State.RUN || engine.state == State.COUNTDOWN || seconds >= 0) {
+                    size = readSize(software);
+                    score = labels.score(strip);
+                }
+            }
+            return engine.step(p, size, seconds, score, SystemClock.elapsedRealtime());
         }
 
         private int readSize(Bitmap source) {
@@ -442,7 +493,7 @@ public class MacroService extends AccessibilityService {
         dispatch(p, 90);
     }
 
-    private void joystick(float dx, float dy, long ms) {
+    private void joystick(float dx, float dy, long ms, float yaw) {
         Path p = new Path();
         float len = (float) Math.hypot(dx, dy);
         if (len > 0) {
@@ -456,7 +507,7 @@ public class MacroService extends AccessibilityService {
                 ey = y + dy * r;
         p.moveTo(x, y);
         p.lineTo(ex, ey);
-        // Preserve V0.4's finite, non-continuing joystick stroke; no input is held indefinitely.
+        // Bound each stroke so STOP never leaves a finger held down.
         float distance = (float) Math.hypot(ex - x, ey - y);
         final int ramp = 90;
         if (distance > 0 && ms > ramp) {
@@ -473,23 +524,45 @@ public class MacroService extends AccessibilityService {
                 inward = !inward;
             }
         }
-        dispatch(p, ms);
+        GestureDescription.Builder gesture = stroke(p, ms);
+        if (yaw != 0) {
+            // A second dispatch cancels the first one on Android. Send both
+            // fingers together and release the camera before the joystick.
+            float drag = frames.reverse ? yaw : -yaw;
+            Path camera = new Path();
+            camera.moveTo(realW * .66f, realH * .59f);
+            camera.lineTo(realW * cameraEnd(drag), realH * .59f);
+            long start = 45;
+            long length = Math.min(ms - start - 15, Math.abs(yaw) > .12 ? ms - 90 : 250);
+            if (length > 0)
+                gesture.addStroke(new GestureDescription.StrokeDescription(camera, start, length));
+        }
+        dispatch(gesture, ms);
+    }
+
+    private GestureDescription.Builder stroke(Path p, long ms) {
+        return new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(p, 0, ms));
     }
 
     private void dispatch(Path p, long ms) {
+        dispatch(stroke(p, ms), ms);
+    }
+
+    private void dispatch(GestureDescription.Builder gesture, long ms) {
         if (!active || !permitted()) return;
         final int ticket = generation;
         gestureUntil = SystemClock.elapsedRealtime() + ms + 100;
         final long id = watch(true, ms + 450);
         boolean ok =
                 dispatchGesture(
-                        new GestureDescription.Builder()
-                                .addStroke(new GestureDescription.StrokeDescription(p, 0, ms))
-                                .build(),
+                        gesture.build(),
                         new GestureResultCallback() {
                             @Override
                             public void onCompleted(GestureDescription g) {
-                                if (received(id) && active && ticket == generation) schedule(70);
+                                if (received(id) && active && ticket == generation)
+                                    schedule(
+                                            frames.engine.mode == Mode.SMART && ms > 360 ? 70 : 15);
                             }
 
                             @Override
@@ -570,7 +643,6 @@ final class RunEngine {
     private static final long APPROACH_LIMIT = 12000,
             TELEPORT_LIMIT = 20000,
             COUNTDOWN = 3000,
-            RUN_LIMIT = 100000,
             RETURN_LIMIT = 35000,
             REWARD_WAIT = 7000;
     static final int WIDTH = 678, HEIGHT = 305;
@@ -581,12 +653,36 @@ final class RunEngine {
     private static final long MOVE_MS = 1100, RETREAT_MS = 420, TURN_MS = 300;
     private static final long EARLY_STALL_MS = 3000;
     private static final long MID_STALL_MS = 3200;
-    private static final double PRESENT_RISK = .92;
     private static final double TURN_ROUTE_GAIN = 1.65;
     private static final double LOW_MOTION_THRESHOLD = 2.2, MAX_LANE_RISK = .76;
     private final long[] blockedUntil = new long[LANES];
     private final byte[] mask = new byte[GRID_W * GRID_H];
     private final int[] queue = new int[GRID_W * GRID_H];
+
+    static final String MODE_KEY = "navigation_mode",
+            RADIUS_KEY = "circle_radius",
+            GAIN_KEY = "camera_gain",
+            REVERSE_KEY = "camera_reverse";
+
+    enum Mode {
+        SMART("Smart"),
+        CIRCLE("Circle"),
+        HYBRID("Hybrid");
+        final String label;
+
+        Mode(String label) {
+            this.label = label;
+        }
+
+        static Mode parse(String s) {
+            for (Mode m : values()) if (m.name().equals(s)) return m;
+            return SMART;
+        }
+    }
+
+    static float cameraEnd(float drag) {
+        return Math.max(.36f, Math.min(.94f, .66f + drag));
+    }
 
     enum State {
         APPROACH,
@@ -607,11 +703,16 @@ final class RunEngine {
 
     static final class Action {
         final Kind kind;
-        final float x, y;
+        final float x, y, yaw;
         final long ms;
         final String reason;
 
         Action(Kind kind, float x, float y, long ms, String reason) {
+            this(kind, x, y, ms, reason, 0);
+        }
+
+        Action(Kind kind, float x, float y, long ms, String reason, float yaw) {
+            this.yaw = yaw;
             this.kind = kind;
             this.x = x;
             this.y = y;
@@ -638,11 +739,57 @@ final class RunEngine {
 
     private final Template start, menu, running, lobby;
     State state = State.APPROACH;
-    private long since, runStart;
+    private long since;
     private int missing, runX = -1, runY;
     private boolean approached;
+    final Mode mode;
+    private final CirclePlan circle;
+    private final RunTelemetry telemetry = new RunTelemetry();
+    private RunTelemetry.Result completed;
+    private long lastTap;
+    private int taps;
+    private boolean rewardsSeen, returned;
+
+    boolean needsHud() {
+        return (state != State.APPROACH || returned) && state != State.ENTER;
+    }
+
+    private long correctedAt;
+    private int deflections;
+
+    RunTelemetry.Result takeResult() {
+        RunTelemetry.Result r = completed;
+        completed = null;
+        return r;
+    }
+
+    private void completeRun() {
+        if (completed == null) completed = telemetry.finish(mode);
+    }
 
     RunEngine(Template start, Template menu, Template running, Template lobby, long now) {
+        this(
+                start,
+                menu,
+                running,
+                lobby,
+                now,
+                Mode.SMART,
+                CirclePlan.DEFAULT_RADIUS,
+                CirclePlan.DEFAULT_GAIN);
+    }
+
+    RunEngine(
+            Template start,
+            Template menu,
+            Template running,
+            Template lobby,
+            long now,
+            Mode mode,
+            int radius,
+            int gain) {
+        this.mode = mode;
+        circle = new CirclePlan(radius, gain);
         this.start = start;
         this.menu = menu;
         this.running = running;
@@ -658,20 +805,77 @@ final class RunEngine {
     }
 
     Action step(int[] px, int size, long now) {
+        return step(px, size, -1, -1, now);
+    }
+
+    // Retry only when both the button and menu title are still visible.
+    private Action startTap(int[] px, long now) {
+        Match button = match(px, start, .39, .62, .62, .85);
+        if (button.score < .72) return null;
+        double title = match(px, menu, .32, .17, .69, .34).score;
+        if (title < .78 && (title < .72 || button.score < .86)) return null;
+        if (button.score < CONF || title < .78) {
+            // Compressed captures sometimes soften the lettering. Require both a
+            // title match and green button fill before accepting this match.
+            int green = 0;
+            for (int y = 3; y < start.h - 3; y += 2)
+                for (int x = 3; x < start.w - 3; x += 2) {
+                    int c = px[(button.y + y) * WIDTH + button.x + x];
+                    if (g(c) > 150 && g(c) > r(c) + 65 && g(c) > b(c) + 75) green++;
+                }
+            if (green < 75) return null;
+        }
+        lastTap = now;
+        taps++;
+        return new Action(
+                Kind.TAP,
+                (button.x + start.w / 2f) / WIDTH,
+                (button.y + start.h / 2f) / HEIGHT,
+                90,
+                null);
+    }
+
+    static boolean rewardsVisible(int[] px) {
+        // Port the AHK dimming check to the mobile snow band. Use only after
+        // repeated HUD loss. The game dismisses rewards without a tap.
+        int dim = 0;
+        for (int y = 193; y < 259; y += 7)
+            for (int x = 444; x < 574; x += 10) {
+                int c = px[y * WIDTH + x];
+                int v = (r(c) + g(c) + b(c)) / 3;
+                if (v >= 74 && v <= 149) dim++;
+            }
+        return dim >= 93;
+    }
+
+    private static boolean counting(int[] px) {
+        // Outlined white number at center, replaced by green GO.
+        int dark = 0, white = 0, green = 0;
+        for (int y = 92; y <= 111; y++)
+            for (int x = 322; x <= 356; x++) {
+                int c = px[y * WIDTH + x];
+                if (Math.max(r(c), Math.max(g(c), b(c))) < 100) dark++;
+                if (Math.min(r(c), Math.min(g(c), b(c))) > 218) white++;
+                if (g(c) > 200 && g(c) > r(c) + 33 && g(c) > b(c) + 45) green++;
+            }
+        return dark >= 9 && white >= 35 && green < 30;
+    }
+
+    Action step(int[] px, int size, int seconds, long points, long now) {
         boolean inRun = arenaVisible(px);
         long age = now - since;
         switch (state) {
             case APPROACH:
-                if (inRun) return stop("Already in arena");
-                Match button = match(px, start, .39, .62, .62, .85);
-                if (button.score >= CONF && match(px, menu, .32, .17, .69, .34).score >= .78) {
+                if (inRun) {
+                    if (!returned || seconds != 90) return stop("Already in arena");
+                    change(State.COUNTDOWN, now);
+                    return delay(COUNTDOWN);
+                }
+                taps = 0;
+                Action tap = startTap(px, now);
+                if (tap != null) {
                     change(State.ENTER, now);
-                    return new Action(
-                            Kind.TAP,
-                            (button.x + start.w / 2f) / WIDTH,
-                            (button.y + start.h / 2f) / HEIGHT,
-                            90,
-                            null);
+                    return tap;
                 }
                 if (age > APPROACH_LIMIT) return stop("No Start Run");
                 if (approached) return delay(400);
@@ -682,17 +886,31 @@ final class RunEngine {
                     change(State.COUNTDOWN, now);
                     return delay(COUNTDOWN);
                 }
-                return age > TELEPORT_LIMIT ? stop("No arena") : delay(400);
+                if (age > TELEPORT_LIMIT) return stop("No arena");
+                if (taps < 3 && now - lastTap >= 1500) {
+                    Action retry = startTap(px, now);
+                    if (retry != null) return retry;
+                }
+                return delay(400);
             case COUNTDOWN:
                 if (age < COUNTDOWN) return delay(COUNTDOWN - age);
                 if (!inRun) return age > 6000 ? stop("Lost arena") : delay(360);
+                if (age < 4300 && (seconds == 90 || seconds < 0) && counting(px)) return delay(360);
                 change(State.RUN, now);
-                runStart = now;
+                telemetry.reset(now);
+                circle.reset();
+                correctedAt = now - 5000;
+                deflections = 0;
+                rewardsSeen = returned = false;
                 resetNavigation(now);
                 // Use the first eligible screenshot instead of waiting for another.
                 break;
             case RUN:
                 if (!inRun) {
+                    // The button slides out before the score. Read the final
+                    // strip on that first missing frame, with no gesture.
+                    if (missing == 0 && seconds == 0) telemetry.update(now, seconds, points);
+                    if (missing == 1 && telemetry.atZero()) completeRun();
                     previous = null;
                     sparseSince = -1;
                     moved = false;
@@ -701,22 +919,32 @@ final class RunEngine {
                     steerValid = false;
                     lastLane = -1;
                     emptyFrames = blindTurns = 0;
-                    if (++missing >= 4) change(State.RETURN, now);
+                    if (++missing >= 4) {
+                        change(State.RETURN, now);
+                        if (telemetry.atZero()) completeRun();
+                    }
                     return delay(380);
                 }
                 missing = 0;
-                if (now - runStart > RUN_LIMIT) {
-                    change(State.RETURN, now);
-                    return delay(500);
-                }
                 break;
             case RETURN:
             case REWARDS:
                 // A temporary overlay can hide End Run. Reacquire the same run
                 // without resetting its clock or replaying the entrance.
                 if (inRun) {
+                    // A transition can fall between screenshots. A completed
+                    // run, a reward screen and a fresh 1:30 distinguish a new
+                    // arena from reacquiring a briefly hidden End Run button.
+                    if (state == State.REWARDS
+                            && rewardsSeen
+                            && (telemetry.atZero() || (telemetry.playedFullRun() && size == 0))
+                            && seconds == 90) {
+                        completeRun();
+                        change(State.COUNTDOWN, now);
+                        return delay(COUNTDOWN);
+                    }
                     missing = 0;
-                    if (now - runStart > RUN_LIMIT)
+                    if (telemetry.expired(now))
                         return age > RETURN_LIMIT ? stop("Run did not end") : delay(500);
                     change(State.RUN, now);
                     lastReroute = now;
@@ -726,14 +954,41 @@ final class RunEngine {
                     if (++missing >= 4) change(State.REWARDS, now);
                     return delay(500);
                 }
-                if (age >= REWARD_WAIT && match(px, lobby, .49, .76, .66, .99).score >= .76) {
+                if (rewardsVisible(px)) {
+                    if (!rewardsSeen && match(px, lobby, .49, .76, .66, .99).score >= .76) {
+                        rewardsSeen = true;
+                        if (telemetry.playedFullRun()) completeRun();
+                    }
+                    if (age > RETURN_LIMIT) return stop("Rewards still visible");
+                    return delay(360);
+                }
+                if ((rewardsSeen || age >= REWARD_WAIT)
+                        && match(px, lobby, .49, .76, .66, .99).score >= .76) {
+                    completeRun();
+                    returned = true;
+                    taps = 0;
+                    Action ready = startTap(px, now);
+                    if (ready != null) {
+                        change(State.ENTER, now);
+                        return ready;
+                    }
                     change(State.APPROACH, now);
                     return delay(200);
                 }
                 return age > RETURN_LIMIT ? stop("Lobby not confirmed") : delay(600);
         }
+        telemetry.update(now, seconds, points);
+        if (telemetry.expired(now)) {
+            change(State.RETURN, now);
+            return delay(500);
+        }
+        if (telemetry.atZero()) return delay(telemetry.finishDelay(now));
         frameSize = size;
-        return navigate(px, now, now - runStart);
+        long elapsed = telemetry.routeTime(now);
+        Action a = navigate(px, now, elapsed);
+        if (telemetry.finalSeconds(now) && a.kind == Kind.MOVE && a.y < 0)
+            return new Action(a.kind, a.x, a.y, telemetry.strokeDuration(now), a.reason, a.yaw);
+        return a;
     }
 
     static final class Template {
@@ -1226,7 +1481,7 @@ final class RunEngine {
         private final int[][] masks = new int[11][16];
         private final int[] intensity = new int[OCR_W * OCR_H];
         private final int[] glyph = new int[64];
-        private final int[] left = new int[11], right = new int[11];
+        private final int[] left = new int[12], right = new int[12];
 
         int read(int[] p) {
             if (p.length != intensity.length) return -1;
@@ -1278,6 +1533,10 @@ final class RunEngine {
                             break;
                         }
                 int height = bottom - top;
+                if (n == 12 && i == 6) {
+                    if (top < 14 || height > 9 || width > 7) return -1;
+                    continue;
+                }
                 if (width < 2 || height < 8) return -1;
                 int k = 0;
                 for (int y = 1; y < 16; y += 2)
@@ -1529,7 +1788,8 @@ final class RunEngine {
 
     private static boolean wallColor(int c) {
         int r = r(c), g = g(c), b = b(c);
-        return r < 184
+        return !cyan(c)
+                && r < 184
                 && g < 209
                 && b > r + 9
                 && b - g < 75
@@ -1541,18 +1801,10 @@ final class RunEngine {
         return r >= 65 && r <= 205 && r - g >= 28 && g < r * .73 && b < g * .85 && g >= 20;
     }
 
-    /**
-     * The giant decorative purple presents are a recurring boundary landmark. Recognize tall, broad
-     * magenta panels by column support even when the timer/score interrupts their visible outline.
-     * Ignore the lower ball area. This deliberately does not classify small purple collectibles as
-     * obstacles.
-     */
-    private static boolean presentPurple(int c) {
-        int rr = r(c), gg = g(c), bb = b(c);
-        return rr >= 100 && bb >= 145 && gg < 115 && rr - gg >= 55 && bb - gg >= 80;
-    }
-
-    private final int[] votes = new int[WIDTH], tops = new int[WIDTH], bottoms = new int[WIDTH];
+    // A pickup can be too large to collect yet still traversable. Remember its
+    // own pixels only, so cropping at the ball or HUD cannot turn its lower half
+    // into an apparent pickup. Never close a lane because of its color or size.
+    private final boolean[] oversize = new boolean[GRID_W * GRID_H];
 
     // Width at each image row, for both the scenery and the pickup scans.
     // The top of a gift or ice block can be well above the ball's white core.
@@ -1599,68 +1851,22 @@ final class RunEngine {
         return ink * 3 >= n;
     }
 
-    private void markGiantPresents(int[] p, Scene scene) {
-        Arrays.fill(votes, 0);
-        Arrays.fill(bottoms, 0);
-        Arrays.fill(tops, HEIGHT);
-        for (int x = 12; x < WIDTH - 12; x += 2) {
-            for (int y = 4; y <= 140; y += 2) {
-                // Keep the band immediately below the HUD as evidence for
-                // tall purple panels rising above the ball.
-                if (onHud(x, y) || (y > 102 && onBall(x, y))) continue;
-                if (presentPurple(p[y * WIDTH + x])) {
-                    votes[x]++;
-                    tops[x] = Math.min(tops[x], y);
-                    bottoms[x] = y;
-                }
-            }
-        }
-        // A ribbon can split one large panel into two. Allow a short gap.
-        for (int x = 12; x < WIDTH - 12; ) {
-            if (votes[x] < 10) {
-                x += 2;
-                continue;
-            }
-            int left = x, right = x, top = HEIGHT, bottom = 0, columns = 0, pixels = 0, gap = 0;
-            while (x < WIDTH - 12 && gap <= 12) {
-                if (votes[x] >= 10) {
-                    right = x;
-                    top = Math.min(top, tops[x]);
-                    bottom = Math.max(bottom, bottoms[x]);
-                    columns++;
-                    pixels += votes[x];
-                    gap = 0;
-                } else gap += 2;
-                x += 2;
-            }
-            int width = right - left + 2, height = bottom - top + 2;
-            if (width < 32 || height < 43 || columns < 13 || pixels < 250 || bottom < 80) continue;
-            double hazard = bottom >= 92 ? PRESENT_RISK : .70;
-            int lo = laneFor(directionFor(left - 12)), hi = laneFor(directionFor(right + 12));
-            for (int lane = lo; lane <= hi; lane++)
-                scene.risk[lane] = Math.max(scene.risk[lane], hazard);
-            if (lo > 0) scene.risk[lo - 1] = Math.max(scene.risk[lo - 1], hazard * .60);
-            if (hi + 1 < LANES) scene.risk[hi + 1] = Math.max(scene.risk[hi + 1], hazard * .60);
-        }
-    }
-
-    /** Estimate wall risk and detect large colorful structures BEFORE cropping the target area. */
     private Scene analyze(int[] p, long elapsed, long now) {
         Scene s = sceneBuffer;
         double growth = growthStage(elapsed, now);
         s.reset(growth);
         projectBall(growth);
         Arrays.fill(mask, (byte) 0);
-        // Large scenery must be recognized at its full visible extent, including above the HUD.
-        // Merge all saturated colors here so a present and its ribbon are one obstacle.
+        Arrays.fill(oversize, false);
+        // Measure the extent before cropping the target area. A ribbon and
+        // its box form one proposal, even when they have different colors.
         for (int gy = 0; gy < GRID_H; gy++)
             for (int gx = 0; gx < GRID_W; gx++) {
                 int x = gx * 2, y = gy * 2;
                 if (onHud(x, y) || onBall(x, y)) continue;
                 if (objectColor(p[y * WIDTH + x]) != 0) mask[gy * GRID_W + gx] = 1;
             }
-        // Large connected scenery: strong risk across occupied lanes. Do not reward its lower
-        // fragments.
+
         for (int idx = 0; idx < mask.length; idx++) {
             if (mask[idx] == 0) continue;
             int head = 0, tail = 0;
@@ -1691,19 +1897,14 @@ final class RunEngine {
                 }
             }
             int w = (maxX - minX + 1) * 2, h = (maxY - minY + 1) * 2;
-            if (maxY * 2 < 90 || minY * 2 > 130) continue;
-            if ((h >= 57 && tail >= 55)
-                    || (w >= 68 && tail >= 130)
-                    || (h >= 40 && w >= 40 && tail >= 240)) {
-                if (blueBanner(p, tail, minX * 2, minY * 2, maxX * 2, maxY * 2)) continue;
-                int left = laneFor(directionFor(minX * 2)), right = laneFor(directionFor(maxX * 2));
-                // Distant scenery must not completely ban an otherwise productive lane.
-                double hazard = maxY * 2 >= 146 ? .96 : maxY * 2 >= 115 ? .78 : .35;
-                for (int l = left; l <= right; l++) s.risk[l] = Math.max(s.risk[l], hazard);
+            double depth = Math.min(1, Math.max(0, (maxY * 2 - 92) / 92.0));
+            double limit = (24 + 50 * growth) * (.78 + .46 * depth);
+            if (Math.max(w, h) > 1.42 * limit || tail > 480 + 470 * growth) {
+                for (int j = 0; j < tail; j++) oversize[queue[j]] = true;
             }
         }
-        markGiantPresents(p, s);
-        // Broad grey/blue cliff faces: use ground-facing band and upper reference band.
+        // Only terrain contributes to avoidance. Exclude pixels of the
+        // traversable connected components even when they are blue-gray.
         for (int l = 0; l < LANES; l++) {
             int x = Math.round(WIDTH * .5f + laneDirection(l) * WIDTH * .37f);
             int n = 0, walls = 0;
@@ -1711,7 +1912,8 @@ final class RunEngine {
                 for (int xx = Math.max(0, x - 34); xx < Math.min(WIDTH, x + 35); xx += 3) {
                     if (yy > 137 && Math.abs(xx - WIDTH * .5) < 45 + 54 * growth) continue;
                     n++;
-                    if (wallColor(p[yy * WIDTH + xx])) walls++;
+                    if (!oversize[(yy / 2) * GRID_W + xx / 2] && wallColor(p[yy * WIDTH + xx]))
+                        walls++;
                 }
             double ratio = n == 0 ? 0 : (double) walls / n;
             // Weight wall-like pixels near the ground more heavily than distant cliffs.
@@ -1721,27 +1923,13 @@ final class RunEngine {
                     if (Math.abs(xx - WIDTH * .5) < 45 + 47 * growth) continue;
                     if (yy > 174 && (xx < 185 || xx > 530)) continue;
                     closeN++;
-                    if (wallColor(p[yy * WIDTH + xx])) close++;
+                    if (!oversize[(yy / 2) * GRID_W + xx / 2] && wallColor(p[yy * WIDTH + xx]))
+                        close++;
                 }
             double closeRatio = closeN == 0 ? 0 : (double) close / closeN;
             double hazard = Math.max(ratio * 1.12, closeRatio * 1.50);
-            // Tall nearby tree trunks are immovable. Require vertical continuity to
-            // avoid penalizing small gingerbread collectibles of a similar color.
-            int bands = 0;
-            double strongest = 0;
-            for (int y0 = 87; y0 < 159; y0 += 18) {
-                int total = 0, brown = 0;
-                for (int yy = y0; yy < y0 + 18; yy += 3)
-                    for (int xx = Math.max(0, x - 28); xx < Math.min(WIDTH, x + 29); xx += 3) {
-                        if (yy > 137 && Math.abs(xx - WIDTH * .5) < 35 + 40 * growth) continue;
-                        total++;
-                        if (trunkColor(p[yy * WIDTH + xx])) brown++;
-                    }
-                double f = total == 0 ? 0 : (double) brown / total;
-                if (f > .30) bands++;
-                strongest = Math.max(strongest, f);
-            }
-            if (bands >= 3 && strongest > .50) hazard = Math.max(hazard, .94);
+            // Only ground-facing cliff evidence affects route clearance.
+            // A colored tree or present by itself says nothing about collision.
             s.risk[l] = Math.max(s.risk[l], Math.min(.95, hazard));
         }
         // Grow clearance around nearby obstacles without propagating their
@@ -1760,7 +1948,7 @@ final class RunEngine {
         for (int gy = topRow; gy <= 94; gy++)
             for (int gx = 19; gx < GRID_W - 19; gx++) {
                 int x = gx * 2, y = gy * 2;
-                if (onBall(x, y) || onHud(x, y)) continue;
+                if (onBall(x, y) || onHud(x, y) || oversize[gy * GRID_W + gx]) continue;
                 if (y >= 174 && (x < 185 || x > 530)) continue;
                 // Color patches touching on a gift or ribbon form one proposal.
                 if (objectColor(p[y * WIDTH + x]) != 0) mask[gy * GRID_W + gx] = 1;
@@ -2069,6 +2257,94 @@ final class RunEngine {
                 && !productive(now);
     }
 
+    private Action arc(CirclePlan.Leg leg, float forward) {
+        lastSteer = leg.steer;
+        lastLane = laneFor(leg.steer);
+        steerValid = moved = true;
+        return new Action(Kind.MOVE, leg.steer, forward, leg.ms, null, leg.yaw);
+    }
+
+    private Action orbit(Scene s, long now, long elapsed) {
+        int center = LANES / 2;
+        boolean hybrid = mode == Mode.HYBRID;
+        boolean nearEnd = elapsed >= 86_000;
+        boolean earning = telemetry.earning(now);
+        boolean lowScore = telemetry.slow(now);
+        boolean productive = earning || !lowScore && productive(now);
+        boolean jam =
+                stuck >= 2 && !earning && (s.n > 0 || s.risk[center] >= OPEN_RISK || stuck >= 3);
+        boolean dry =
+                moved
+                        && !productive
+                        && (lowScore
+                                || weakRoute(s, now)
+                                || (sizeFresh(now) && now - lastGrowth >= 2500));
+        boolean blocked =
+                s.risk[center] >= MAX_LANE_RISK || lastLane >= 0 && s.risk[lastLane] >= .84;
+        long limit = telemetry.finalSeconds(now) ? 315 : 1000;
+        if ((jam || blocked || dry) && now - correctedAt >= (jam ? 950 : blocked ? 720 : 2100)) {
+            rememberFailure(now);
+            int side = openSide(s);
+            if (now - correctedAt < 3200 && deflections > 0 && !productive) side = -escapeSide;
+            searchSide = side;
+            int lane = -1;
+            double best = -1;
+            for (int l = 0; l < LANES; l++) {
+                if (l == center || !available(s, l, now)) continue;
+                double value =
+                        (1 - s.risk[l])
+                                * (1 + Math.min(s.loot[l], 22) / 5)
+                                * (laneDirection(l) * side > 0 ? 1.3 : 1)
+                                * (1 - .18 * Math.abs(laneDirection(l)));
+                if (value > best) {
+                    best = value;
+                    lane = l;
+                }
+            }
+            if (lane >= 0) side = lane < center ? -1 : 1;
+            // The camera is turning. Restore a failed lane on the next frame
+            // only if the background signature still matches that failed view.
+            Arrays.fill(blockedUntil, 0L);
+            boolean reverse = jam || lane < 0;
+            escapeSide = side;
+            correctedAt = lastRouteTurn = now;
+            deflections++;
+            sparseSince = -1;
+            stuck = 0;
+            escapeGraceUntil = now + 1000;
+            float steer = reverse ? side * .55f : laneDirection(lane);
+            // Maintain steering through a camera swipe, even during recovery.
+            return arc(
+                    circle.avoid(side, steer, reverse, limit),
+                    reverse ? .80f : blocked ? -.20f : -.63f);
+        }
+        if (productive) deflections = 0;
+        float target = 0;
+        double confidence = 0;
+        if (hybrid) {
+            Target t = chooseTarget(s, now, elapsed);
+            if (t != null) {
+                target = t.direction;
+                // Require a better chain before leaving a productive arc.
+                double scale = productive ? 11 : lowScore ? 5 : 8;
+                confidence = Math.min(1, t.score / scale);
+                if (nearEnd && t.base > 130) confidence = 1;
+                if (steerValid && target * lastSteer < -.18 && productive && !blocked)
+                    confidence *= .4;
+            }
+        }
+        CirclePlan.Leg leg =
+                circle.next(s.growth, hybrid, target, confidence, productive, nearEnd, limit);
+        if (!available(s, laneFor(leg.steer), now)) {
+            int lane = openLane(s, now);
+            if (lane < 0) return arc(circle.avoid(escapeSide, escapeSide * .5f, true, limit), .85f);
+            return arc(
+                    new CirclePlan.Leg(laneDirection(lane), 0, Math.min(450, limit)),
+                    blocked ? -.18f : -.75f);
+        }
+        return arc(leg, -1);
+    }
+
     private Action navigate(int[] px, long now, long elapsed) {
         long before = lastGrowth;
         updateProgress(px, now);
@@ -2082,6 +2358,7 @@ final class RunEngine {
         previous = px;
         Scene scene = analyze(px, elapsed, now);
         recallFailures(px, now);
+        if (mode != Mode.SMART) return orbit(scene, now, elapsed);
         int center = LANES / 2;
         if (escapeStage == 1) {
             escapeStage = 0;
