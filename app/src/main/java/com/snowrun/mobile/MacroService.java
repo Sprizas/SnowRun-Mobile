@@ -17,7 +17,7 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run V0.16. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run V0.17. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
     private static final float JOY_X = .214f, JOY_Y = .72f, JOY_RADIUS = .072f;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -73,7 +73,7 @@ public class MacroService extends AccessibilityService {
         }
         if (overlay != null || wm == null) return;
         Button button = new Button(this);
-        button.setText("SNOW START 0.16");
+        button.setText("SNOW START 0.17");
         button.setTextSize(11);
         WindowManager.LayoutParams p =
                 new WindowManager.LayoutParams(
@@ -375,6 +375,7 @@ public class MacroService extends AccessibilityService {
         final RunEngine engine;
         final int[][] pixels = {new int[WIDTH * HEIGHT], new int[WIDTH * HEIGHT]};
         final int[] hud = new int[OCR_W * OCR_H];
+        final SizeReader reader = new SizeReader();
         final Bitmap scaled = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
         final Canvas canvas = new Canvas(scaled);
         final Rect dst = new Rect(0, 0, WIDTH, HEIGHT);
@@ -408,14 +409,14 @@ public class MacroService extends AccessibilityService {
                     || bottom <= y) return -1;
             if (right - x == OCR_W && bottom - y == OCR_H) {
                 source.getPixels(hud, 0, OCR_W, x, y, OCR_W, OCR_H);
-                return readSizePixels(hud);
+                return reader.read(hud);
             }
             Bitmap crop = null, normalized = null;
             try {
                 crop = Bitmap.createBitmap(source, x, y, right - x, bottom - y);
                 normalized = Bitmap.createScaledBitmap(crop, OCR_W, OCR_H, true);
                 normalized.getPixels(hud, 0, OCR_W, 0, 0, OCR_W, OCR_H);
-                return readSizePixels(hud);
+                return reader.read(hud);
             } catch (RuntimeException e) {
                 return -1;
             } finally {
@@ -693,6 +694,7 @@ final class RunEngine {
             case RUN:
                 if (!inRun) {
                     previous = null;
+                    sparseSince = -1;
                     moved = false;
                     stuck = 0;
                     escapeStage = 0;
@@ -830,6 +832,8 @@ final class RunEngine {
     // Do not infer productivity from a changing camera or a progress-bar animation.
     private int paceAnchor = -1;
     private long paceAnchorAt = 0, productiveUntil = 0;
+    private long sparseSince = -1;
+    private int sparseSize;
     private static final long PACE_WINDOW_MS = 3000, PRODUCTIVE_HOLD_MS = 1800;
     private static final int PACE_MIN_GAIN = 20;
 
@@ -859,6 +863,7 @@ final class RunEngine {
 
     private void resetNavigation(long now) {
         previous = null;
+        sparseSince = -1;
         moved = false;
         steerValid = false;
         stuck = 0;
@@ -891,6 +896,7 @@ final class RunEngine {
 
     private static final class Candidate {
         int x, base, lane;
+        long cell;
         float direction;
         double value;
     }
@@ -944,6 +950,9 @@ final class RunEngine {
             }
             item.x = x;
             item.base = base;
+            // A 12 by 5 grid in the analysis image. Adjacent fragments of
+            // one ribbon should not each earn a separate route bonus.
+            item.cell = 1L << (x / 57 + 12 * (base / 42));
             item.lane = lane;
             item.direction = d;
             item.value = value;
@@ -1170,23 +1179,143 @@ final class RunEngine {
         return result;
     }
 
-    // Read white glyph interiors against the outlined HUD font. Ambiguous or occluded labels are
-    // rejected.
+    // The full-resolution phone and a scaled display can produce very different
+    // white interiors. Keep the binary reader for crisp edges. For antialiased
+    // text, compare the intensity across each glyph, retaining the dark holes
+    // that distinguish e.g. 5 and 9. Order is "Size:cm0123456789". Each row
+    // stores 8x8 four-bit mean intensities from labeled crops in trials 1–3.
+    private static final String[] SOFT_HEX = {
+        "6cddded7deda8aa5eec94210aeedc983389bdfea01238dfe9998aefdadeeedc6", // S
+        "bbddeddd66778777889aa999ddeefeeeddeffeeeddeffeeeddeefeeecceeeedd", // i
+        "ccdddddc89beffec249dffc802aefea429efda307cffd810ceffeb76eeeeeeed", // z
+        "5accccb6becaacecdfcaacfeefedddfeefda8897dfb85573beecbbb54adeeec5", // e
+        "ccdeddcceeefeeee99abba996677775566787755bbbccbaaeeefeeeedddeeddd", // :
+        "38cdddca9dedccdccfc94466deb50011efb50010dfc82255aeedbbcc39ceeeda", // c
+        "dccc9bdafedfedeefd9ff9cffa4ee3aff81ed18ff81ed18ff81dd18fe81dc17e", // m
+        "3adeeca2aeecceeadea339edee8117eede8107dedea229eeaeeccefb3adeedb3", // 0
+        "deefffed99ceffee56adefee46adefee46adefee45adefee46adefee45adefee", // 1
+        "7bdeeda5bcbbdefc12018cfd0003beeb0149deb616dfec61aeffec87deeeeeed", // 2
+        "bdeefeeb68ceffd803befeb502beeeea0169bdfd00016bfeaa9acefdcdeeedb6", // 3
+        "017bc91004cd93102bdb52107eda8982bfebbed7dffeeffdbbccefec0013adc4", // 4
+        "9eeeddd9aeec9985bffecb94beeeeeea7889cefd21127cfeaa9acefdceeeeda5", // 5
+        "18bdedd87efecba4cffeedb3effeefe9efeaadfdeec54aeeafeaadec2adeeec5", // 6
+        "dfeeeffeeecbeffeb943cffb0002dff70015efe4004bfec0018efc7006bec610", // 7
+        "6cddddc5cfeaaefbbeebbeea9eeeeee9bedaadebeda33beedec88dfd6cdeedc6", // 8
+        "7dedddb4eedaadebeec9adfebeeeeefe4aabcefe03349dfd599adfe99eeedb81", // 9
+    };
+
+    private static final byte[][] SOFT = decodeSoft();
+
+    private static byte[][] decodeSoft() {
+        byte[][] data = new byte[SOFT_HEX.length][64];
+        for (int i = 0; i < data.length; i++)
+            for (int j = 0; j < 64; j++)
+                data[i][j] = (byte) Character.digit(SOFT_HEX[i].charAt(j), 16);
+        return data;
+    }
+
     static int readSizePixels(int[] p) {
-        if (p.length != OCR_W * OCR_H) return -1;
-        // Keep native-resolution matching first. Scaling and compression
-        // can dim the white interiors enough to break up the characters.
-        boolean[] white = new boolean[p.length];
-        int[] col = new int[OCR_W];
-        int[][] masks = new int[11][16];
-        int nativeRead = decodeSize(p, 220, white, col, masks);
-        if (nativeRead >= 0) return nativeRead;
-        // A relaxed reading must still match the full Size and cm label,
-        // with the same digit margin. Reject conflicting decodes.
-        int high = decodeSize(p, 190, white, col, masks);
-        int low = decodeSize(p, 175, white, col, masks);
-        if (high >= 0 && low >= 0 && high != low) return -1;
-        return Math.max(high, low);
+        return new SizeReader().read(p);
+    }
+
+    // Owned by the analysis worker. No per-frame temporary arrays or bitmaps
+    // are needed for OCR on the target display.
+    static final class SizeReader {
+        private final boolean[] white = new boolean[OCR_W * OCR_H];
+        private final int[] col = new int[OCR_W];
+        private final int[][] masks = new int[11][16];
+        private final int[] intensity = new int[OCR_W * OCR_H];
+        private final int[] glyph = new int[64];
+        private final int[] left = new int[11], right = new int[11];
+
+        int read(int[] p) {
+            if (p.length != intensity.length) return -1;
+            for (int i = 0; i < p.length; i++)
+                intensity[i] = Math.min(r(p[i]), Math.min(g(p[i]), b(p[i])));
+            int nativeRead = decodeSize(intensity, 220, white, col, masks);
+            int soft = softRead(190);
+            if (nativeRead >= 0 && nativeRead == soft) return nativeRead;
+            int alternate = softRead(202);
+            if (soft >= 0 && alternate >= 0 && soft != alternate) return -1;
+            soft = Math.max(soft, alternate);
+            if (alternate >= 0 && nativeRead < 0) return alternate;
+            int dim = softRead(175);
+            if (dim >= 0 && soft >= 0 && dim != soft) return -1;
+            soft = Math.max(soft, dim);
+            if (nativeRead >= 0) return soft < 0 || nativeRead == soft ? nativeRead : -1;
+            if (soft >= 0) return soft;
+            int high = decodeSize(intensity, 190, white, col, masks);
+            int low = decodeSize(intensity, 175, white, col, masks);
+            return high >= 0 && low >= 0 && high != low ? -1 : Math.max(high, low);
+        }
+
+        private int softRead(int threshold) {
+            Arrays.fill(col, 0);
+            for (int y = 0; y < OCR_H; y++)
+                for (int x = 0; x < OCR_W; x++) if (intensity[y * OCR_W + x] > threshold) col[x]++;
+            int n = 0;
+            for (int x = 0; x < OCR_W; ) {
+                if (col[x] <= 1) {
+                    x++;
+                    continue;
+                }
+                if (n == left.length) return -1;
+                left[n] = x;
+                while (x < OCR_W && col[x] > 1) x++;
+                right[n] = x - 1;
+                n++;
+            }
+            if (n < 8) return -1;
+            int size = 0;
+            for (int i = 0; i < n; i++) {
+                int lo = left[i], width = right[i] - lo;
+                int top = OCR_H, bottom = -1;
+                for (int y = 0; y < OCR_H; y++)
+                    for (int x = lo; x <= right[i]; x++)
+                        if (intensity[y * OCR_W + x] > threshold) {
+                            top = Math.min(top, y);
+                            bottom = y;
+                            break;
+                        }
+                int height = bottom - top;
+                if (width < 2 || height < 8) return -1;
+                int k = 0;
+                for (int y = 1; y < 16; y += 2)
+                    for (int x = 1; x < 16; x += 2) {
+                        int at = (top + y * height / 16) * OCR_W + lo + x * width / 16;
+                        int sum =
+                                intensity[at]
+                                        + intensity[at + 1]
+                                        + intensity[at + OCR_W]
+                                        + intensity[at + OCR_W + 1];
+                        glyph[k++] = Math.max(0, Math.min(15, (sum - 256) / 46));
+                    }
+                // Validate both fixed parts of the label. Each digit has
+                // to be a close match and clearly beat its runner-up.
+                if (i < 5 || i >= n - 2) {
+                    if (distance(i < 5 ? i : 7 + i - n) > 180) return -1;
+                    continue;
+                }
+                int best = Integer.MAX_VALUE, second = best, digit = -1;
+                for (int d = 0; d < 10; d++) {
+                    int error = distance(7 + d);
+                    if (error < best) {
+                        second = best;
+                        best = error;
+                        digit = d;
+                    } else second = Math.min(second, error);
+                }
+                if (best > 136 || second - best < 25) return -1;
+                size = size * 10 + digit;
+            }
+            return size;
+        }
+
+        private int distance(int ch) {
+            int sum = 0;
+            for (int i = 0; i < glyph.length; i++) sum += Math.abs(glyph[i] - SOFT[ch][i]);
+            return sum;
+        }
     }
 
     private static int decodeSize(
@@ -1195,7 +1324,7 @@ final class RunEngine {
         for (int y = 0; y < OCR_H; y++)
             for (int x = 0; x < OCR_W; x++) {
                 int c = p[y * OCR_W + x];
-                boolean ink = r(c) > threshold && g(c) > threshold && b(c) > threshold;
+                boolean ink = c > threshold;
                 white[y * OCR_W + x] = ink;
                 if (ink) col[x]++;
             }
@@ -1296,7 +1425,14 @@ final class RunEngine {
         // Keep adapting above 650 cm. A short OCR outage should not suddenly
         // shrink the self mask and turn attached objects into apparent targets.
         double size = measuredSize;
-        if (!sizeFresh(now)) size = Math.max(size, Math.min(700, elapsed / 135.0));
+        if (!sizeFresh(now)) {
+            double estimate = Math.min(700, elapsed / 135.0);
+            // In a slow run the time model can be hundreds of cm ahead of
+            // the label. Bound extrapolation from the last trusted reading.
+            if (measuredSize >= 0)
+                estimate = Math.min(estimate, measuredSize + (now - sizeSeenAt) * .008);
+            size = Math.max(size, estimate);
+        }
         return size <= 650 ? .82 * size / 650 : Math.min(1, .82 + .18 * (size - 650) / 350);
     }
 
@@ -1741,6 +1877,7 @@ final class RunEngine {
             int lane = first.lane;
             if (!available(s, lane, now)) continue;
             double group = 0, next = 0;
+            long followUps = 0;
             for (int j = 0; j < s.n; j++) {
                 if (i == j) continue;
                 Candidate other = s.items[j];
@@ -1753,6 +1890,7 @@ final class RunEngine {
                 } else if (dy > 16 && dx < reach + .80 * dy) {
                     double alignment = 1 - .6 * dx / (reach + .80 * dy);
                     next = Math.max(next, value * alignment / (1 + .005 * dy));
+                    if (value >= 1.5 && alignment >= .55) followUps |= other.cell;
                 }
             }
             // Discount a tempting patch beyond an obstructed intermediate
@@ -1763,8 +1901,12 @@ final class RunEngine {
                 crossing = Math.max(crossing, s.risk[step]);
             }
             double d = first.direction;
+            // Prefer a line that continues through several independently
+            // occupied areas. Leave the immediate pickup in control near time-out.
+            int depth = Long.bitCount(followUps & ~first.cell);
+            double continuation = future * next * (1 + .20 * Math.min(3, Math.max(0, depth - 1)));
             double score =
-                    (first.value + .52 * Math.min(group, 13) + future * next)
+                    (first.value + .52 * Math.min(group, 13) + continuation)
                             * Math.pow(1 - s.risk[lane], 1.55)
                             * (1 - .32 * Math.abs(d))
                             * (1 - .57 * crossing);
@@ -1777,6 +1919,8 @@ final class RunEngine {
                 double delta = Math.abs(d - lastSteer);
                 score *= 1 - .14 * Math.min(1, delta);
                 if (delta < .25 && s.risk[lane] < OPEN_RISK) score *= gaining ? 1.32 : 1.12;
+                if (gaining && d * lastSteer < -.18 && lastLane >= 0 && available(s, lastLane, now))
+                    score *= .80;
             }
             if (Math.abs(d) < .48) s.ahead = Math.max(s.ahead, score);
             if (score > s.best.score) {
@@ -1863,6 +2007,7 @@ final class RunEngine {
 
     private Action rotate(int side, long now, long duration, float fraction) {
         lastRouteTurn = now;
+        sparseSince = -1;
         lastLane = -1;
         moved = false;
         steerValid = false;
@@ -1893,6 +2038,35 @@ final class RunEngine {
             }
         }
         return best;
+    }
+
+    // At a pale boundary the ball may still gain a centimeter at a time.
+    // A trickle of growth resets the physical stall watchdog, correctly,
+    // but does not make an empty route worth keeping. Only compare actual
+    // readings from a sustained sparse view, never elapsed-time estimates.
+    private boolean weakRoute(Scene s, long now) {
+        if (!moved || s.n > 12 || !sizeFresh(now) || now < escapeGraceUntil) {
+            sparseSince = -1;
+            return false;
+        }
+        long occupied = 0;
+        for (int i = 0; i < s.n; i++) occupied |= s.items[i].cell;
+        if (Long.bitCount(occupied) > 6) {
+            sparseSince = -1;
+            return false;
+        }
+        if (sizeSeenAt != now) return false;
+        long span = now - sparseSince;
+        int gain = measuredSize - sparseSize;
+        if (sparseSince < 0 || span > 3800 || gain < 0 || 1000L * gain > 2 * span) {
+            sparseSince = now;
+            sparseSize = measuredSize;
+            return false;
+        }
+        return span >= 1400
+                && (gain > 0 || s.n == 0)
+                && now - lastRouteTurn >= 3200
+                && !productive(now);
     }
 
     private Action navigate(int[] px, long now, long elapsed) {
@@ -1929,6 +2103,7 @@ final class RunEngine {
         // away is enough while the field is moving, even during an OCR gap.
         boolean jam = stuck >= 2 && obstruction;
         boolean reroute = now >= escapeGraceUntil && (dry || jam);
+        boolean sparse = weakRoute(scene, now);
         if (reroute) {
             rememberFailure(now);
             escapeCount++;
@@ -1948,6 +2123,17 @@ final class RunEngine {
             }
         }
         Target target = chooseTarget(scene, now, elapsed);
+        if (sparse && !reroute && elapsed < 86000) {
+            // One short look toward the better flank. Keep a strong pickup
+            // directly ahead while the scenery still moves.
+            if (target == null || target.score < 5 || quiet || Math.abs(target.direction) > .65) {
+                rememberFailure(now);
+                lastReroute = now;
+                emptyFrames = 0;
+                searchSide = openSide(scene);
+                return rotate(searchSide, now, 260, .18f);
+            }
+        }
         if (target == null) {
             emptyFrames++;
             if (!reroute && emptyFrames == 1) searchSide = openSide(scene);

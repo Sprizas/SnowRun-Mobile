@@ -428,6 +428,92 @@ public final class RunEngineChecks {
         check(avoid.kind == TURN || (avoid.kind == MOVE && avoid.y < 0), "No premature retreat");
     }
 
+    static void sparseRoutes() throws Exception {
+        int[] edge = arena(-1);
+        rect(edge, 208, 112, 8, 8, RED);
+        RunEngine e = ready();
+        for (int i = 0; i < 3; i++)
+            check(
+                    expect(e.step(edge, 248 + i, T + 900L * i), MOVE).y < 0,
+                    "Do not retreat while a thin route is growing");
+        Action look = expect(e.step(edge, 251, T + 2700), TURN);
+        check(look.x < 0 && look.ms <= 300 && look.y <= .20, "Short look toward the richer flank");
+        for (int i = 0; i < 4; i++) expect(e.step(edge, 252 + i, T + 3100 + 800L * i), MOVE);
+
+        e = ready();
+        for (int i = 0; i < 6; i++) expect(e.step(edge, 100 + 5 * i, T + 900L * i), MOVE);
+
+        int[] busy = arena(-1);
+        for (int x = 70; x < 640; x += 38) rect(busy, x, 114, 10, 10, RED);
+        e = ready();
+        for (int i = 0; i < 6; i++) expect(e.step(busy, 312 + i, T + 900L * i), MOVE);
+
+        // An obscured label, a busy view or a break in the run must not
+        // turn one weak observation into evidence of sustained slow growth.
+        e = ready();
+        expect(e.step(edge, 190, T), MOVE);
+        expect(e.step(edge, 191, T + 900), MOVE);
+        expect(e.step(busy, 192, T + 1800), MOVE);
+        expect(e.step(edge, 193, T + 2700), MOVE);
+        expect(e.step(edge, 194, T + 3600), MOVE);
+        expect(e.step(edge, -1, T + 4500), MOVE);
+        expect(e.step(frame(-1), -1, T + 5200), WAIT);
+        expect(e.step(edge, 195, T + 5800), MOVE);
+
+        e = ready();
+        expect(e.step(busy, 20, T), MOVE);
+        for (int i = 0; i < 4; i++) expect(e.step(edge, 710 + i, T + 86000 + 900L * i), MOVE);
+
+        e = ready();
+        expect(e.step(edge, 98, T), MOVE);
+        expect(e.step(edge, 100, T + 900), MOVE);
+        var stage = RunEngine.class.getDeclaredMethod("growthStage", long.class, long.class);
+        stage.setAccessible(true);
+        double estimate = (double) stage.invoke(e, 60000L, T + 5000L);
+        check(
+                estimate >= .82 * 100 / 650 && estimate < .82 * 140 / 650,
+                "A short OCR gap must not promote a slow run to the clock estimate");
+
+        // Identical first and second pickups. A third distinct pickup on
+        // the right gives this direction a longer collection line.
+        int[] route = arena(-1);
+        for (int x : new int[] {200, 470}) {
+            rect(route, x, 166, 10, 10, RED);
+            rect(route, x, 130, 10, 10, RED);
+        }
+        rect(route, 470, 94, 10, 10, RED);
+        check(expect(ready().step(route, -1, T), MOVE).x > .3, "Prefer an extended route");
+    }
+
+    static void readerReuse() throws Exception {
+        SizeReader reader = new SizeReader();
+        var field = RunEngine.class.getDeclaredField("SOFT");
+        field.setAccessible(true);
+        byte[][] patterns = (byte[][]) field.get(null);
+        int[] pixels = new int[OCR_W * OCR_H];
+        for (int value : new int[] {9, 59, 195, 509, 811, 1000}) {
+            Arrays.fill(pixels, 0xff303030);
+            String label = "Size:" + value + "cm";
+            for (int i = 0; i < label.length(); i++) {
+                byte[] pattern = patterns["Size:cm0123456789".indexOf(label.charAt(i))];
+                for (int j = 0; j < pattern.length; j++) {
+                    int level = 64 + pattern[j] * 12;
+                    int at = (4 + 2 * (j / 8)) * OCR_W + 4 + 17 * i + 2 * (j % 8);
+                    int shade = 0xff000000 | level * 0x010101;
+                    pixels[at] =
+                            pixels[at + 1] = pixels[at + OCR_W] = pixels[at + OCR_W + 1] = shade;
+                }
+            }
+            check(reader.read(pixels) == value, "Read shaded glyphs " + value);
+            for (int y = 0; y < OCR_H; y++)
+                Arrays.fill(pixels, y * OCR_W, y * OCR_W + 20, 0xff222222);
+            check(reader.read(pixels) == -1, "Missing Size prefix");
+            Arrays.fill(pixels, -1);
+            check(reader.read(pixels) == -1, "No stale data after a blank crop");
+        }
+        check(reader.read(new int[1]) == -1, "Reject wrong OCR dimensions");
+    }
+
     public static void main(String[] args) throws Exception {
         start = asset("start");
         menu = asset("menu");
@@ -442,6 +528,8 @@ public final class RunEngineChecks {
         lateRun();
         callbackWatch();
         fountain();
+        sparseRoutes();
+        readerReuse();
         System.out.println(
                 "Passed " + assertions + " assertions on synthetic frames and UI templates.");
     }
