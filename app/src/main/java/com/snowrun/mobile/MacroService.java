@@ -19,7 +19,7 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run V0.21. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run V0.22. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
     private static final float JOY_X = .214f, JOY_Y = .72f, JOY_RADIUS = .072f;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -144,7 +144,7 @@ public class MacroService extends AccessibilityService {
     }
 
     private String startLabel() {
-        return "START 0.21 • " + selectedMode(prefs).label;
+        return "START 0.22 • " + selectedMode(prefs).label;
     }
 
     private Frames frames;
@@ -165,7 +165,7 @@ public class MacroService extends AccessibilityService {
             Toast.makeText(
                             this,
                             "Open Snow Run Mobile and review the disclosure before enabling"
-                                + " Accessibility.",
+                                    + " Accessibility.",
                             Toast.LENGTH_LONG)
                     .show();
             disableSelf();
@@ -970,29 +970,113 @@ final class RunEngine {
         return step(px, size, -1, -1, now);
     }
 
-    // Retry only when both the button and menu title are still visible.
-    private Action startTap(int[] px, long now) {
-        Match button = match(px, start, .39, .62, .62, .85);
-        if (button.score < .72) return null;
-        double title = match(px, menu, .32, .17, .69, .34).score;
-        if (title < .78 && (title < .72 || button.score < .86)) return null;
-        if (button.score < CONF || title < .78) {
-            // Compressed captures sometimes soften the lettering. Require both a
-            // title match and green button fill before accepting this match.
-            int green = 0;
-            for (int y = 3; y < start.h - 3; y += 2)
-                for (int x = 3; x < start.w - 3; x += 2) {
-                    int c = px[(button.y + y) * WIDTH + button.x + x];
-                    if (g(c) > 150 && g(c) > r(c) + 65 && g(c) > b(c) + 75) green++;
-                }
-            if (green < 75) return null;
+    // Button and heading may have different text scales even on the same panel.
+    // Only build the small variants needed by this session, never during navigation.
+    private final Scales headings = new Scales(16), buttons = new Scales(6);
+
+    private static final class Scales {
+        final int margin;
+        final Template[] cache;
+
+        Scales(int margin) {
+            this.margin = margin;
+            cache = new Template[(2 * margin + 1) * 3];
         }
+
+        // Try widths within ~10% of the reference. At this resolution a one-pixel
+        // difference in text height matters even if the width is unchanged.
+        void refine(int[] px, Template ref, int cx, int cy, int minW, int maxW, Match best) {
+            int from = Math.max(ref.w - margin, minW), to = Math.min(ref.w + margin, maxW);
+            for (int w = from; w <= to; w++) {
+                for (int h = ref.h - 1; h <= ref.h + 1; h++) {
+                    if (w == ref.w && h == ref.h) continue; // Already checked at full range.
+                    int index = (w - ref.w + margin) * 3 + h - ref.h + 1;
+                    if (cache[index] == null) cache[index] = ref.scaled(w, h);
+                    int x = cx - w / 2, y = cy - h / 2;
+                    search(px, cache[index], x - 2, y - 3, x + 2, y + 3, best);
+                }
+            }
+        }
+    }
+
+    // Estimate the bounds of the outlined text on the white panel. The bounds
+    // only narrow the search. The complete phrase still has to match.
+    private double scaledHeading(int[] px, int cx) {
+        Match best = new Match();
+        int top = (int) (.17 * HEIGHT), end = (int) (.34 * HEIGHT);
+        int left = WIDTH, right = 0;
+        for (int y = top; y <= end; y++) {
+            int ink = 0, first = WIDTH, last = 0;
+            if (y < end) {
+                for (int x = cx - 93; x <= cx + 93; x++) {
+                    int c = px[y * WIDTH + x];
+                    if (r(c) < 165 && g(c) < 165 && b(c) < 165) {
+                        first = Math.min(first, x);
+                        last = x;
+                        ink++;
+                    }
+                }
+            }
+            if (ink >= 15) {
+                left = Math.min(left, first);
+                right = Math.max(right, last);
+                continue;
+            }
+            int width = right - left + 1;
+            if (y - top >= 7 && y - top <= 18 && Math.abs(left + right - 2 * cx) <= 10) {
+                headings.refine(
+                        px, menu, (left + right) / 2, (top + y) / 2, width - 3, width + 3, best);
+            }
+            top = y + 1;
+            left = WIDTH;
+            right = 0;
+        }
+        return best.score;
+    }
+
+    private boolean greenFill(int[] px, Match button) {
+        int green = 0;
+        for (int y = 3; y < start.h - 3; y += 2)
+            for (int x = 3; x < start.w - 3; x += 2) {
+                int c = px[(button.y + y) * WIDTH + button.x + x];
+                if (g(c) > 150 && g(c) > r(c) + 65 && g(c) > b(c) + 75) green++;
+            }
+        return green >= 75;
+    }
+
+    private static boolean confirmed(double button, double title) {
+        return button >= .72 && (title >= .78 || (title >= .72 && button >= .86));
+    }
+
+    // Both calibration and gesture dispatch must verify the same pair on fresh pixels.
+    private Match entrance(int[] px) {
+        Match button = match(px, start, .39, .62, .62, .85);
+        if (button.score < .55) return null; // Candidate only. Never authorizes a tap.
+        double title = match(px, menu, .32, .17, .69, .34).score;
+        if ((button.score < CONF || title < .78) && !greenFill(px, button)) return null;
+        if (!confirmed(button.score, title)) {
+            if (button.score < .86) {
+                int cx = button.x + start.w / 2, cy = button.y + start.h / 2;
+                buttons.refine(px, start, cx, cy, 0, WIDTH, button);
+            }
+            if (button.score < .72) return null;
+            if (title < .78)
+                title = Math.max(title, scaledHeading(px, button.x + button.pattern.w / 2));
+            if (!confirmed(button.score, title)) return null;
+        }
+        button.score = Math.min(button.score, title);
+        return button;
+    }
+
+    private Action startTap(int[] px, long now) {
+        Match button = entrance(px);
+        if (button == null) return null;
         lastTap = now;
         taps++;
         return new Action(
                 Kind.TAP,
-                (button.x + start.w / 2f) / WIDTH,
-                (button.y + start.h / 2f) / HEIGHT,
+                (button.x + button.pattern.w / 2f) / WIDTH,
+                (button.y + button.pattern.h / 2f) / HEIGHT,
                 90,
                 null);
     }
@@ -1188,6 +1272,32 @@ final class RunEngine {
             variance = Math.max(0, squares - sum * mean);
         }
 
+        // Bilinear sampling shared by Android and the desktop replay checks.
+        private Template scaled(int width, int height) {
+            int[] scaled = new int[width * height];
+            for (int y = 0; y < height; y++) {
+                float v = Math.max(0, (y + .5f) * h / height - .5f);
+                int top = (int) v * w, bottom = Math.min((int) v + 1, h - 1) * w;
+                for (int x = 0; x < width; x++) {
+                    float u = Math.max(0, (x + .5f) * w / width - .5f);
+                    int left = (int) u, right = Math.min(left + 1, w - 1);
+                    int a = mix(p[top + left], p[top + right], u - left);
+                    int b = mix(p[bottom + left], p[bottom + right], u - left);
+                    scaled[y * width + x] = mix(a, b, v - (int) v);
+                }
+            }
+            return new Template(width, height, scaled);
+        }
+
+        private static int mix(int a, int b, float weight) {
+            int color = 0xff000000;
+            for (int shift = 0; shift <= 16; shift += 8) {
+                int l = (a >> shift) & 255, r = (b >> shift) & 255;
+                color |= Math.round(l + (r - l) * weight) << shift;
+            }
+            return color;
+        }
+
         // Same normalized cross-correlation and absolute-error penalty as V0.12.
         double score(int[] px, int x, int y) {
             int sum = 0, squares = 0, dot = 0, err = 0;
@@ -1210,22 +1320,36 @@ final class RunEngine {
     private static class Match {
         double score = -1;
         int x, y;
+        Template pattern;
     }
 
     private static Match match(
             int[] px, Template t, double l, double top, double r, double bottom) {
         Match best = new Match();
-        for (int y = (int) (top * HEIGHT); y + t.h <= (int) (bottom * HEIGHT); y++) {
-            for (int x = (int) (l * WIDTH); x + t.w <= (int) (r * WIDTH); x++) {
+        search(
+                px,
+                t,
+                (int) (l * WIDTH),
+                (int) (top * HEIGHT),
+                (int) (r * WIDTH) - t.w,
+                (int) (bottom * HEIGHT) - t.h,
+                best);
+        return best;
+    }
+
+    private static void search(
+            int[] px, Template t, int left, int top, int lastX, int lastY, Match best) {
+        for (int y = top; y <= lastY; y++) {
+            for (int x = left; x <= lastX; x++) {
                 double score = t.score(px, x, y);
                 if (score > best.score) {
                     best.score = score;
+                    best.pattern = t;
                     best.x = x;
                     best.y = y;
                 }
             }
         }
-        return best;
     }
 
     private static final int RUN_X = 409, RUN_Y = 71;
@@ -1250,9 +1374,8 @@ final class RunEngine {
             double displacement = Math.abs(run.x - RUN_X) + Math.abs(run.y - RUN_Y);
             return arena - Math.min(.095, displacement * .016);
         }
-        double button = match(px, start, .39, .62, .62, .85).score;
-        if (button > .65)
-            return Math.max(arena, Math.min(button, match(px, menu, .32, .17, .69, .34).score));
+        Match button = entrance(px);
+        if (button != null) return Math.max(arena, button.score);
         return Math.max(arena, match(px, lobby, .49, .76, .66, .99).score);
     }
 

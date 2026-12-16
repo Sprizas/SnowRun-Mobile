@@ -44,3 +44,7 @@ The four-run Hybrid 0.19 video supplied these small image regions. Frame numbers
 The 195 × 26 size fixtures use the recorded label region. Frame 4734 (coveredLabel) shows 1,381 cm with a star over the prefix. Frame 4698 (coveredDigits) obscures the number and must be rejected.
 
 The recorded growth test uses the same run 2 label samples and original timestamps as the 0.19 replays with 55 and 25 ms overhead. It starts at the last accepted size before the rapid growth interval and withholds the score channel to exercise size confirmation during visual effects.
+
+## V0.22 entrance checks
+
+The Samsung A57 clip of V0.21 supplied the two 300 × 48 strips in `entranceA57.png`. Both come from the 3.00 s sample at 1046 × 480. The top strip starts at (372, 98) and contains the heading. The bottom strip starts at (372, 332) and contains Start Run. The tests place these strips at the recorded coordinates and simulate other display sizes. The fixture stays outside the APK. A detection in replay cannot confirm touch delivery on hardware.

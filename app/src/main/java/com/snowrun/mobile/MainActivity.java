@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
         TextView title = text("Snow Run Mobile", 28, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
-        TextView version = text("V0.21 • Experimental", 15, MUTED);
+        TextView version = text("V0.22 • Experimental", 15, MUTED);
         version.setGravity(Gravity.CENTER);
         layout.addView(version);
 

@@ -1,4 +1,4 @@
-# Snow Run Mobile V0.21
+# Snow Run Mobile V0.22
 
 An experimental native Android controller for Snowball Run. The objective is to maximize points across consecutive runs. No point threshold stops the controller. Snowball size helps estimate pickup eligibility.
 
@@ -15,7 +15,7 @@ An experimental native Android controller for Snowball Run. The objective is to 
 
 The ordinary **App permissions** page can be empty. Android manages Accessibility services separately. On a phone using Serbian, **Dozvole za aplikacije** is the ordinary permissions page. In **Pristupačnost**, use **Snow Run Mobile controls**. The main switch reads **Isključeno** when off. **Dozvoli** confirms the system prompt. **Prečica** controls a separate shortcut.
 
-If the switch immediately turns off, check that the disclosure was accepted in Snow Run first. On older builds the checkbox was at the bottom of the main screen. After agreeing, enable the service again. Version 0.21 displays the disclosure first and reports whether the service is connected. If the switch stays on but START is missing, verify the floating macro is on, the screen is unlocked and Roblox is in the foreground.
+If the switch immediately turns off, check that the disclosure was accepted in Snow Run first. On older builds the checkbox was at the bottom of the main screen. After agreeing, enable the service again. Since version 0.21, the app displays the disclosure first and reports whether the service is connected. If the switch stays on but START is missing, verify the floating macro is on, the screen is unlocked and Roblox is in the foreground.
 
 If Android explicitly reports a restricted setting or an administrator policy, follow the device’s guidance. Keep security protections enabled. The ordinary full-control prompt alone does not establish a policy block. For further diagnosis note the Android and One UI versions, what happens immediately after confirmation and the exact message in Snow Run.
 
@@ -36,6 +36,12 @@ Circle defaults to a 70% radius and 100% turn strength. Start with Circle to che
 The app uses Android 11 or later (API 30+) because it captures the screen through the Accessibility service. Run Roblox full-screen in landscape with an English game interface and standard touch controls. There is no processor-specific native library. OEM restrictions on Accessibility, protected screens, unusual HUD settings, custom thumbsticks and split-screen layouts can affect operation.
 
 At startup the app checks the edges for black bars. Depending on the screen shape it compares the known menu and arena artwork at several scales and offsets. It rechecks on transitions, repeated misses and resolution changes. The joystick and camera use the visible game area. The Start Run tap uses the matched button's position. A shifted score crop is accepted only with a clock match. The title and button still have to pass the start checks.
+
+### When Start Run is visible
+
+**APPROACH** means the macro is looking for the Snow Run panel. Version 0.22 checks the original templates first. If Roblox renders “Roll the biggest snowball!” at a different scale from the green **Start Run!** button, the detector estimates where the heading is and compares both images at nearby sizes. The full heading and the button must still match. The blue snowflake beside the dice is a lobby landmark for layout calibration and the return after rewards. The macro never taps it.
+
+**ENTER** means the macro requested a tap on the matched button. If the panel remains open, the macro can retry twice. Each retry needs a fresh match. **COUNTDOWN** means the arena was detected. If the macro stops, note the message on the floating button and whether it reached ENTER.
 
 JVM tests exercise rendered interface templates at 1280 × 720, 1920 × 1080, 2160 × 1080, 2340 × 1080, 2400 × 1080, 2520 × 1080, 2712 × 1220 and 3200 × 1440. Physical-device compatibility, battery use and scoring remain unverified.
 

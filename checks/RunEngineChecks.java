@@ -1259,6 +1259,90 @@ public final class RunEngineChecks {
                 "Save the settled bonus run once in the new mode");
     }
 
+    // The A57 video has a wider subtitle even when the green button is close to
+    // the original size. Reconstruct only the two strips used by the detector.
+    static void recordedEntrance() throws IOException {
+        int[] strips = fixture("entranceA57");
+        BufferedImage scene = new BufferedImage(1046, 480, BufferedImage.TYPE_INT_RGB);
+        java.awt.Graphics2D g = scene.createGraphics();
+        g.setColor(java.awt.Color.WHITE);
+        g.fillRect(0, 0, 1046, 480);
+        g.dispose();
+        scene.setRGB(372, 98, 300, 48, strips, 0, 300);
+        scene.setRGB(372, 332, 300, 48, strips, 300 * 48, 300);
+        int[] panel = normalize(scene, new GameLayout(0, 0, 1046, 480));
+        int[] blank = frame(-1);
+        for (Mode mode : Mode.values()) {
+            RunEngine e =
+                    new RunEngine(start, menu, running, lobby, T, mode, mode.radius(), mode.gain());
+            expect(e.step(blank, -1, T), MOVE);
+            Action tap = expect(e.step(panel, -1, T + 800), TAP);
+            check(
+                    Math.abs(tap.x * 1046 - 522) < 3 && Math.abs(tap.y * 480 - 356) < 3,
+                    "A57 button center");
+            check(e.state == State.ENTER, "A57 changes state after the first tap");
+            expect(e.step(panel, -1, T + 2200), WAIT);
+            expect(e.step(blank, -1, T + 2400), WAIT);
+            expect(e.step(panel, -1, T + 2800), TAP);
+            expect(e.step(panel, -1, T + 4500), TAP);
+            expect(e.step(panel, -1, T + 6200), WAIT);
+            check(
+                    expect(e.step(arena(-1), -1, T + 6600), WAIT).ms == 3000,
+                    "Countdown after retries");
+        }
+        for (int[] phone : new int[][] {{1046, 480}, {2048, 945}, {2340, 1080}}) {
+            int w = phone[0], h = phone[1];
+            GameLayout screen = new GameLayout(0, 0, w, h);
+            BufferedImage display = draw(scene, w, h, 0, 0, w, h);
+            RunEngine e = fresh();
+            GameLayout selected =
+                    GameLayout.select(screen.variants(), v -> e.layoutScore(normalize(display, v)));
+            check(selected != null, "Menu calibration with A57 strips at width " + w);
+            Action tap = expect(e.step(normalize(display, selected), -1, T), TAP);
+            check(
+                    Math.abs(selected.px(tap.x) / w - 522f / 1046) < .004
+                            && Math.abs(selected.py(tap.y) / h - 356f / 480) < .009,
+                    "A57 tap mapped to the display");
+        }
+        int[] noTitle = panel.clone(), noButton = panel.clone();
+        rect(noTitle, 230, 60, 220, 35, -1);
+        rect(noButton, 280, 206, 125, 40, -1);
+        int[] genericGreen = noButton.clone();
+        rect(genericGreen, 305, 214, 67, 24, 0xff38eb10);
+        int[] stripes = noTitle.clone();
+        for (int x = 258; x < 418; x += 4) rect(stripes, x, 71, 2, 12, 0xff111111);
+        int[] grayButton = panel.clone();
+        for (int i = 206 * WIDTH; i < 246 * WIDTH; i++) {
+            int c = grayButton[i], gray = (r(c) + g(c) + b(c)) / 3;
+            grayButton[i] = 0xff000000 | gray * 0x010101;
+        }
+        int[] icon = frame(-1);
+        paste(icon, lobby, 380, 249);
+        RunEngine e = fresh();
+        expect(e.step(icon, -1, T), MOVE);
+        long time = T;
+        for (int[] missing :
+                new int[][] {icon, noTitle, noButton, genericGreen, stripes, grayButton}) {
+            time += 400;
+            expect(e.step(missing, -1, time), WAIT);
+            check(e.state == State.APPROACH, "A partial menu never authorizes a tap");
+        }
+        expect(e.step(panel, -1, time + 400), TAP);
+        expect(e.step(noTitle, -1, time + 2100), WAIT);
+        expect(e.step(genericGreen, -1, time + 2500), WAIT);
+        expect(e.step(panel, -1, time + 2900), TAP);
+
+        // A visible panel after rewards still needs lobby confirmation.
+        e = fresh();
+        e.state = State.REWARDS;
+        expect(e.step(panel, -1, T + 3500), WAIT);
+        check(e.state == State.REWARDS, "Missing lobby landmark");
+        int[] returned = panel.clone();
+        paste(returned, lobby, 380, 249);
+        expect(e.step(returned, -1, T + 3900), TAP);
+        check(e.state == State.ENTER, "Confirmed lobby and panel after rewards");
+    }
+
     static void layouts() {
         check(!GameLayout.landscape(1080, 2400) && !GameLayout.landscape(0, 0), "Reject portrait");
         GameLayout bars =
@@ -1392,6 +1476,7 @@ public final class RunEngineChecks {
         growthTracking();
         hybrid020();
         layouts();
+        recordedEntrance();
         System.out.println(
                 "Passed "
                         + assertions
