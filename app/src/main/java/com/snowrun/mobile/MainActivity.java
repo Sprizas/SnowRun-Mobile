@@ -50,6 +50,17 @@ public class MainActivity extends Activity {
     private CheckBox consent;
     private Switch overlaySwitch;
     private Button settings;
+    private LinearLayout disclosure;
+    private Button review;
+    private final Runnable recheck = this::refreshControls;
+    private static final String DISCLOSURE =
+            "Snow Run uses Android Accessibility to check the active app, capture the screen and"
+                + " perform touch gestures in Roblox. Screen images can contain sensitive"
+                + " information. They are processed on this phone. The app has no internet"
+                + " permission.\n\n"
+                + "Use only where permitted. Leaving Roblox stops the run. Turning off the floating"
+                + " macro keeps Accessibility enabled. You can revoke consent in Snow Run or turn"
+                + " the service off in Android Settings at any time.";
     private Button roblox;
     private boolean refreshing;
     private RunHistory history;
@@ -82,7 +93,7 @@ public class MainActivity extends Activity {
         TextView title = text("Snow Run Mobile", 28, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
-        TextView version = text("V0.20 • Experimental", 15, MUTED);
+        TextView version = text("V0.21 • Experimental", 15, MUTED);
         version.setGravity(Gravity.CENTER);
         layout.addView(version);
 
@@ -90,6 +101,7 @@ public class MainActivity extends Activity {
         status = text("Checking Accessibility…", 16, MUTED);
         layout.addView(status);
 
+        addAccessSetup(layout, scroll);
         overlaySwitch = new Switch(this);
         overlaySwitch.setText("Enable floating macro");
         overlaySwitch.setTextColor(Color.WHITE);
@@ -117,57 +129,32 @@ public class MainActivity extends Activity {
         roblox = button(layout, "Open Roblox");
         roblox.setOnClickListener(v -> openRoblox());
 
-        settings = button(layout, "Manage Accessibility permissions");
-        settings.setOnClickListener(v -> openAccessibility());
-
         history = new RunHistory(this);
         heading(layout, "Local scores");
         results = new LinearLayout(this);
         results.setOrientation(LinearLayout.VERTICAL);
         layout.addView(results);
-        heading(layout, "Accessibility disclosure");
-        TextView disclosure =
-                text(
-                        "This app uses Android Accessibility to inspect the active app, capture"
-                            + " screen images and perform touchscreen gestures. Screen images may"
-                            + " contain sensitive information.\n\n"
-                            + "Screenshots are processed locally. The app requests no internet"
-                            + " permission and does not upload screenshots. Automation is intended"
-                            + " only for Roblox; use it only where permitted.\n\n"
-                            + "Turning the floating macro off stops automation without revoking"
-                            + " Accessibility access. Leaving Roblox also stops the run. Returning"
-                            + " to Roblox restores the button when enabled, but a new run requires"
-                            + " you to press START. You can revoke consent or disable the service"
-                            + " in Android Settings at any time.",
-                        15,
-                        Color.WHITE);
-        layout.addView(disclosure);
-
-        consent = new CheckBox(this);
-        consent.setText("I understand and agree.");
-        consent.setTextColor(Color.WHITE);
-        consent.setTextSize(16);
-        layout.addView(consent);
-        consent.setOnCheckedChangeListener(
-                (button, checked) -> {
-                    if (refreshing) return;
-                    SharedPreferences.Editor editor = prefs.edit().putBoolean(CONSENT, checked);
-                    if (!checked) editor.putBoolean(MacroService.OVERLAY_ENABLED, false);
-                    editor.apply();
-                    refreshControls();
-                });
-
-        Button revoke = button(layout, "Revoke consent");
-        revoke.setOnClickListener(
-                v -> {
-                    // Deliberate revocation is distinct from the ordinary macro OFF switch.
-                    prefs.edit()
-                            .putBoolean(CONSENT, false)
-                            .putBoolean(MacroService.OVERLAY_ENABLED, false)
-                            .apply();
-                    refreshControls();
-                    openAccessibility();
-                });
+        review = button(layout, "Review or revoke consent");
+        review.setOnClickListener(
+                v ->
+                        new AlertDialog.Builder(this)
+                                .setTitle("Accessibility disclosure")
+                                .setMessage(DISCLOSURE)
+                                .setNegativeButton("Close", null)
+                                .setPositiveButton(
+                                        "Revoke consent",
+                                        (dialog, which) -> {
+                                            prefs.edit()
+                                                    .putBoolean(CONSENT, false)
+                                                    .putBoolean(MacroService.OVERLAY_ENABLED, false)
+                                                    .apply();
+                                            refreshControls();
+                                            scroll.fullScroll(View.FOCUS_UP);
+                                            // Allow verification of revocation even when the
+                                            // service was not bound.
+                                            openAccessibility();
+                                        })
+                                .show());
 
         scroll.addView(layout);
         setContentView(scroll);
@@ -175,12 +162,66 @@ public class MainActivity extends Activity {
         refreshControls();
     }
 
+    private void addAccessSetup(LinearLayout layout, ScrollView scroll) {
+        disclosure = new LinearLayout(this);
+        disclosure.setOrientation(LinearLayout.VERTICAL);
+        layout.addView(disclosure);
+        heading(disclosure, "Accessibility disclosure");
+        disclosure.addView(text(DISCLOSURE, 15, Color.WHITE));
+        consent = new CheckBox(this);
+        consent.setText("I understand and agree");
+        consent.setTextColor(Color.WHITE);
+        consent.setTextSize(16);
+        consent.setMinHeight(dp(48));
+        disclosure.addView(consent);
+        consent.setOnCheckedChangeListener(
+                (button, checked) -> {
+                    if (refreshing || !checked) return;
+                    prefs.edit().putBoolean(CONSENT, true).apply();
+                    refreshControls();
+                    scroll.fullScroll(View.FOCUS_UP);
+                });
+        settings = button(layout, "Open Accessibility settings");
+        settings.setOnClickListener(
+                v -> {
+                    if (prefs.getBoolean(CONSENT, false)) openAccessibility();
+                });
+        Button help = button(layout, "Accessibility help");
+        help.setOnClickListener(
+                v ->
+                        new AlertDialog.Builder(this)
+                                .setTitle("Enable Snow Run controls")
+                                .setMessage(
+                                        "1. Read the disclosure in Snow Run and agree only if you"
+                                            + " trust the app. Without consent the service switches"
+                                            + " itself off.\n\n"
+                                            + "2. Open Android Accessibility settings. On Samsung,"
+                                            + " choose Installed apps, then Snow Run Mobile"
+                                            + " controls. Use the top switch and review the full"
+                                            + " control prompt. The shortcut is optional.\n\n"
+                                            + "3. Return here and turn on the floating macro. START"
+                                            + " appears in Roblox.\n\n"
+                                            + "An empty App permissions list is normal. If Android"
+                                            + " shows a restriction, follow the system guidance. A"
+                                            + " managed phone may require its administrator.")
+                                .setPositiveButton("Close", null)
+                                .show());
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
         // Reflect permission changes when returning from Android Settings.
-        if (prefs != null && status != null) refreshControls();
+        refreshControls();
+        // Samsung may finish binding the service after returning to the app.
+        status.postDelayed(recheck, 1000);
         if (history != null) refreshResults();
+    }
+
+    @Override
+    protected void onPause() {
+        status.removeCallbacks(recheck);
+        super.onPause();
     }
 
     private void addModeControls(LinearLayout layout) {
@@ -193,7 +234,7 @@ public class MainActivity extends Activity {
         LinearLayout tuning = new LinearLayout(this);
         tuning.setOrientation(LinearLayout.VERTICAL);
         layout.addView(tuning);
-        Mode current = Mode.parse(prefs.getString(MODE_KEY, Mode.SMART.name()));
+        Mode current = MacroService.selectedMode(prefs);
         for (Mode mode : Mode.values()) {
             RadioButton radio = new RadioButton(this);
             radio.setId(View.generateViewId());
@@ -219,17 +260,10 @@ public class MainActivity extends Activity {
                                 case CIRCLE ->
                                         "Walk inward and orbit the fountain with moving camera"
                                                 + " turns.";
-                                case HYBRID ->
-                                        "Follow the circle and steer through promising pickup"
-                                                + " groups.";
-                                case ADAPTIVE ->
-                                        "Plan pickup chains, adjust turns to scoring and change"
-                                            + " course when points slow down. These settings are"
-                                            + " saved separately.";
                                 case HYBRID_020 ->
                                         "Stay on routes that earn points quickly. Change direction"
-                                            + " when scoring slows, even if the ball keeps growing."
-                                            + " Settings and scores are separate.";
+                                                + " when scoring slows, even if the ball keeps"
+                                                + " growing.";
                             });
                 });
         group.check(group.getChildAt(current.ordinal()).getId());
@@ -277,35 +311,33 @@ public class MainActivity extends Activity {
         parent.addView(bar, new LinearLayout.LayoutParams(-1, dp(42)));
     }
 
+    private void addScoreSummary(LinearLayout parent, String label, RunHistory.Summary entry) {
+        String summary =
+                entry.valid == 0
+                        ? "No final readings"
+                        : String.format(
+                                Locale.getDefault(),
+                                "Median %,.1f  •  Average %,.0f\nLowest %,d  •  Best %,d",
+                                entry.median,
+                                entry.mean,
+                                entry.lowest,
+                                entry.best);
+        parent.addView(
+                text(label + "    " + entry.valid + " / " + entry.runs + " scored", 16, GREEN));
+        parent.addView(text(summary, 15, Color.WHITE));
+    }
+
     private void refreshResults() {
         history.read(
                 stats -> {
                     if (isDestroyed() || isFinishing()) return;
                     results.removeAllViews();
                     for (Mode mode : Mode.values()) {
-                        int i = mode.ordinal();
-                        String summary =
-                                stats.valid[i] == 0
-                                        ? "No final readings"
-                                        : String.format(
-                                                Locale.getDefault(),
-                                                "Median %,.1f  •  Average %,.0f\n"
-                                                        + "Lowest %,d  •  Best %,d",
-                                                stats.median[i],
-                                                stats.mean[i],
-                                                stats.lowest[i],
-                                                stats.best[i]);
-                        results.addView(
-                                text(
-                                        mode.label
-                                                + "    "
-                                                + stats.valid[i]
-                                                + " / "
-                                                + stats.runs[i]
-                                                + " scored",
-                                        16,
-                                        GREEN));
-                        results.addView(text(summary, 15, Color.WHITE));
+                        RunHistory.Summary entry = stats.byMode.get(mode.name());
+                        addScoreSummary(
+                                results,
+                                mode.label,
+                                entry == null ? new RunHistory.Summary() : entry);
                     }
                     results.addView(
                             text(
@@ -326,6 +358,11 @@ public class MainActivity extends Activity {
                             });
                     rows.setVisibility(View.GONE);
                     results.addView(rows);
+                    for (var entry : stats.byMode.entrySet()) {
+                        if (Mode.retired(entry.getKey()))
+                            addScoreSummary(
+                                    rows, Mode.scoreLabel(entry.getKey()), entry.getValue());
+                    }
                     DateFormat time =
                             DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT);
                     for (RunHistory.Row row : stats.latest) {
@@ -339,7 +376,7 @@ public class MainActivity extends Activity {
                                         : row.source.equals("manual") ? "Edited" : "Estimate";
                         TextView view =
                                 text(
-                                        row.mode.label
+                                        row.modeLabel
                                                 + "   "
                                                 + value
                                                 + "   •   "
@@ -360,7 +397,7 @@ public class MainActivity extends Activity {
         if (row.points >= 0) value.setText(Long.toString(row.points));
         value.selectAll();
         new AlertDialog.Builder(this)
-                .setTitle("Correct " + row.mode.label + " score")
+                .setTitle("Correct " + row.modeLabel + " score")
                 .setView(value)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton(
@@ -393,17 +430,17 @@ public class MainActivity extends Activity {
             overlaySwitch.setEnabled(agreed);
             overlaySwitch.setChecked(showOverlay);
             roblox.setEnabled(agreed);
-            settings.setEnabled(true);
-            status.setText(
-                    enabled ? "Accessibility: enabled in Android" : "Accessibility: not enabled");
-            status.setTextColor(enabled ? GREEN : AMBER);
-            if (!agreed) {
-                overlayStatus.setText("Accept the disclosure below before enabling the macro.");
-            } else if (!showOverlay) {
-                overlayStatus.setText(
-                        "OFF — automation stopped; permission is kept if already granted.");
-            } else if (!enabled) {
-                overlayStatus.setText("ON — enable Accessibility in Android Settings first.");
+            disclosure.setVisibility(agreed ? View.GONE : View.VISIBLE);
+            review.setVisibility(agreed ? View.VISIBLE : View.GONE);
+            AccessSetup step = AccessSetup.evaluate(agreed, enabled, MacroService.connection);
+            settings.setEnabled(step.canOpenSettings());
+            status.setText(step.message);
+            status.setTextColor(step == AccessSetup.READY ? GREEN : AMBER);
+            overlayStatus.setVisibility(agreed ? View.VISIBLE : View.GONE);
+            if (!showOverlay) {
+                overlayStatus.setText("OFF — automation stopped. Android access is unchanged.");
+            } else if (step != AccessSetup.READY) {
+                overlayStatus.setText("ON — waiting for the Accessibility service.");
             } else {
                 overlayStatus.setText("ON — open Roblox to show the floating START button.");
             }
@@ -417,11 +454,12 @@ public class MainActivity extends Activity {
         try {
             AccessibilityManager manager =
                     (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
-            if (manager == null || !manager.isEnabled()) return false;
+            if (manager == null) return false;
             ComponentName expected = new ComponentName(this, MacroService.class);
             for (AccessibilityServiceInfo info :
                     manager.getEnabledAccessibilityServiceList(
                             AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+                if (info == null || info.getId() == null) continue;
                 ComponentName actual = ComponentName.unflattenFromString(info.getId());
                 if (expected.equals(actual)) return true;
             }
@@ -432,7 +470,15 @@ public class MainActivity extends Activity {
     }
 
     private void openAccessibility() {
-        startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            Toast.makeText(
+                            this,
+                            "Open Settings → Accessibility → Installed apps manually.",
+                            Toast.LENGTH_LONG)
+                    .show();
+        }
     }
 
     private void openRoblox() {

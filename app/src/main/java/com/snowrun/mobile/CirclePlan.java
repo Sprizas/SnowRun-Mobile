@@ -55,54 +55,31 @@ final class CirclePlan {
                 lane, drag(direction * (reverse ? 46 : 32)), Math.min(limit, reverse ? 420 : 520));
     }
 
-    Leg next(
-            double growth,
-            boolean hybrid,
-            float target,
-            double confidence,
-            boolean earning,
-            boolean nearEnd,
-            long limit) {
-        // During the entry, let Hybrid make a small joystick correction but
-        // preserve the tangent. Neither mode stops walking for the turn.
-        float aim = hybrid ? target * (float) confidence : 0;
+    // Hybrid can steer during the same entry that Circle takes straight ahead.
+    private Leg approach(float aim, long limit) {
         if (inward > 0) {
             long parts = (inward + 999) / 1000;
             long ms = Math.min(limit, (inward + parts - 1) / parts);
             inward -= ms;
             return new Leg(aim * .32f, 0, ms);
         }
-        if (entry > 0) {
-            long ms = Math.min(limit, Math.min(675, entry));
-            entry -= ms;
-            return new Leg(aim * .28f, drag(90.0 * ms / 1350), ms);
-        }
-        // A wider late arc gives a larger ball clearance around the fountain.
+        long ms = Math.min(limit, Math.min(675, entry));
+        entry -= ms;
+        return new Leg(aim * .28f, drag(90.0 * ms / 1350), ms);
+    }
+
+    Leg next(double growth, boolean nearEnd, long limit) {
+        if (inward > 0 || entry > 0) return approach(0, limit);
         double lap = 2 * Math.PI * 4500 * radius * (1 + .115 * growth);
         long period = Math.round(lap / 12);
-        // Follow a dense chain instead of accumulating missed turns that
-        // would snap the camera back when the detour ends.
-        boolean detour = hybrid && confidence >= .63;
-        float desired = aim * (nearEnd ? .98f : .84f);
-        float blend = earning ? .52f : .28f;
-        steer = detour ? steer * blend + desired * (1 - blend) : desired * .45f;
-        long ms =
-                Math.min(
-                        limit,
-                        detour ? Math.abs(steer) > .48 ? 580 : 870 : Math.round(period / 2.0));
+        long ms = Math.min(limit, Math.round(period / 2.0));
         float yaw = 0;
-        if (detour) {
-            untilNudge = Math.max(0, untilNudge - ms);
-            if (!nearEnd && Math.abs(steer) > .37 && Math.abs(target) > .55)
-                yaw = drag(steer * (earning ? 12 : 22));
-        } else {
-            if (untilNudge <= 0) {
-                yaw = drag(side * (nearEnd ? 12 : 30));
-                untilNudge += period;
-            }
-            untilNudge -= ms;
+        if (untilNudge <= 0) {
+            yaw = drag(side * (nearEnd ? 12 : 30));
+            untilNudge += period;
         }
-        return new Leg(steer, yaw, ms);
+        untilNudge -= ms;
+        return new Leg(0, yaw, ms);
     }
 
     // The opening remains calibrated to the user's radius and sensitivity.
@@ -120,10 +97,8 @@ final class CirclePlan {
             long limit,
             double density,
             double motionScale,
-            boolean precise,
             boolean protect) {
-        if (inward > 0 || entry > 0)
-            return next(growth, true, target, confidence, chain, finish, limit);
+        if (inward > 0 || entry > 0) return approach(target * (float) confidence, limit);
         double desiredRing = radius + .11 * growth + .10 * (.5 - density) + (change ? .055 : 0);
         ring = ring * .64 + .36 * Math.min(.94, Math.max(.46, desiredRing));
         long period = Math.round(2 * Math.PI * 4500 * ring / (12 * motionScale));
@@ -144,16 +119,16 @@ final class CirclePlan {
         if (!finish && untilNudge <= 0) {
             // Isolated demands can be met by the joystick alone. Confirm a persistent
             // bearing before spending a second touch or changing the camera frame.
-            if (precise && change) {
+            if (change) {
                 // Lead a diversion with the joystick. Turn the camera only on
                 // a persistent side bearing to avoid swinging past a new cluster.
                 if (Math.abs(steer) > .38 && lastAim * steer > .15) {
                     yaw = drag(steer * 19 * motionScale);
                     untilNudge = 1250;
                 }
-            } else if (change || Math.abs(steer) > (chain ? .60 : .49) && lastAim * steer > .22) {
-                yaw = drag(steer * (chain ? 12 : change ? 32 : 21) * motionScale);
-                untilNudge = change ? 1220 : Math.max(1450, period);
+            } else if (Math.abs(steer) > (chain ? .60 : .49) && lastAim * steer > .22) {
+                yaw = drag(steer * (chain ? 12 : 21) * motionScale);
+                untilNudge = Math.max(1450, period);
             } else if (confidence < .60 || untilNudge <= -period) {
                 // Even during a streak, keep a shallow orbit if there is no target.
                 // Don't turn against an active side detour.

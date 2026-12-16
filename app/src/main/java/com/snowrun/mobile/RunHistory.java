@@ -10,7 +10,9 @@ import android.os.Looper;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -46,26 +48,27 @@ final class RunHistory {
 
     static final class Row {
         final long id, ended, points;
-        final RunEngine.Mode mode;
+        final String modeLabel;
         final String source;
 
         Row(Cursor c) {
             id = c.getLong(0);
             ended = c.getLong(1);
             points = c.isNull(2) ? -1 : c.getLong(2);
-            mode = RunEngine.Mode.parse(c.getString(3));
+            modeLabel = RunEngine.Mode.scoreLabel(c.getString(3));
             source = c.getString(4);
         }
     }
 
+    static final class Summary {
+        long runs, valid, best, lowest;
+        double mean, median;
+    }
+
     static final class Stats {
-        private static final int MODES = RunEngine.Mode.values().length;
         final List<Row> latest = new ArrayList<>();
-        final long[] runs = new long[MODES],
-                valid = new long[MODES],
-                best = new long[MODES],
-                lowest = new long[MODES];
-        final double[] mean = new double[MODES], median = new double[MODES];
+        // Key by the mode recorded at the time, including retired versions.
+        final Map<String, Summary> byMode = new LinkedHashMap<>();
     }
 
     private void run(Consumer<SQLiteDatabase> job) {
@@ -137,14 +140,15 @@ final class RunHistory {
                                         + " END AS p FROM runs) GROUP BY mode",
                                     null)) {
                         while (c.moveToNext()) {
-                            int i = RunEngine.Mode.parse(c.getString(0)).ordinal();
-                            stats.runs[i] = c.getLong(1);
-                            stats.valid[i] = c.getLong(2);
-                            stats.mean[i] = c.getDouble(3);
-                            stats.best[i] = c.getLong(4);
-                            stats.lowest[i] = c.getLong(5);
-                            if (stats.valid[i] > 0)
-                                stats.median[i] = median(db, c.getString(0), stats.valid[i]);
+                            String id = c.getString(0);
+                            Summary summary = new Summary();
+                            summary.runs = c.getLong(1);
+                            summary.valid = c.getLong(2);
+                            summary.mean = c.getDouble(3);
+                            summary.best = c.getLong(4);
+                            summary.lowest = c.getLong(5);
+                            if (summary.valid > 0) summary.median = median(db, id, summary.valid);
+                            stats.byMode.put(id, summary);
                         }
                     }
                     try (Cursor c =

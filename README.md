@@ -1,25 +1,35 @@
-# Snow Run Mobile V0.20
+# Snow Run Mobile V0.21
 
 An experimental native Android controller for Snowball Run. The objective is to maximize points across consecutive runs. No point threshold stops the controller. Snowball size helps estimate pickup eligibility.
 
 ## On the phone
 
-1. Open Snow Run Mobile and review the Accessibility disclosure. Enable the service and the floating macro. Choose a mode before pressing START.
-2. Open Roblox in landscape. Stand near the Snow Run entrance and tap the floating START control. The selected mode appears on the button. Smart is the initial setting. An update keeps the saved selection. Choose **Hybrid 0.20** to try the new planner. Hybrid 0.19 remains available for comparison.
-3. STOP ends the session. A finite touch already in progress may finish. Turning the macro off hides the overlay and keeps Accessibility enabled. Leaving Roblox, locking the phone or losing permission stops the session. A new START is required.
-4. Return to the app to compare scores. **Show recent scores** displays the latest 20 results. Tap a row to enter a correction. Uninstalling or clearing app data removes local history.
+1. Open Snow Run Mobile **before enabling Android Accessibility**. Read the disclosure and select **I understand and agree** only if you trust this build and accept screen access and touch control. Without consent the service disables itself.
+2. Tap **Open Accessibility settings**. On a Samsung Galaxy, open **Installed apps → Snow Run Mobile controls**. Use the top service switch and review Android’s confirmation. The shortcut is optional. Other devices may call the section **Downloaded apps**.
+3. Return to Snow Run. Check for **Accessibility connected**, turn on the floating macro and choose Smart, Circle or Hybrid. Smart is the default.
+4. Open Roblox in landscape. Stand near the Snow Run entrance and tap the floating START control. STOP ends the session. A finite touch already in progress may finish. Turning the macro off hides the overlay and keeps Accessibility enabled. Leaving Roblox, locking the phone or losing permission stops the session. A new START is required.
+5. **Show recent scores** displays the latest 20 results and any archived mode summaries. Tap a row to enter a correction. Uninstalling or clearing app data removes local history.
+6. To withdraw consent, use **Review or revoke consent**. The app turns off the floating macro and opens Android Accessibility settings so you can also check the system switch.
+
+### If the Accessibility switch turns off
+
+The ordinary **App permissions** page can be empty. Android manages Accessibility services separately. On a phone using Serbian, **Dozvole za aplikacije** is the ordinary permissions page. In **Pristupačnost**, use **Snow Run Mobile controls**. The main switch reads **Isključeno** when off. **Dozvoli** confirms the system prompt. **Prečica** controls a separate shortcut.
+
+If the switch immediately turns off, check that the disclosure was accepted in Snow Run first. On older builds the checkbox was at the bottom of the main screen. After agreeing, enable the service again. Version 0.21 displays the disclosure first and reports whether the service is connected. If the switch stays on but START is missing, verify the floating macro is on, the screen is unlocked and Roblox is in the foreground.
+
+If Android explicitly reports a restricted setting or an administrator policy, follow the device’s guidance. Keep security protections enabled. The ordinary full-control prompt alone does not establish a policy block. For further diagnosis note the Android and One UI versions, what happens immediately after confirmation and the exact message in Snow Run.
+
+## Navigation modes
 
 | Mode | Movement | What to watch |
 | --- | --- | --- |
 | Smart | V0.17 visual planner with updated terrain, timer and label handling | Chooses a reachable pickup and checks nearby pickups and follow-ups. This is the default comparison mode. |
 | Circle | Inward walk, gradual right turn, then repeated left camera movements while walking | The first turn should be about 90 degrees. Camera sensitivity and joystick settings affect the path. |
-| Hybrid 0.18 | Uses the same arc as Circle and steers toward clusters when the visual evidence is strong | Check whether detours sustain scoring or take the ball away from the useful ring. |
-| Hybrid 0.19 | Rechecks up to five pickups per route, adapts the orbit and monitors scoring | Compare the number of long gaps in collection. |
-| Hybrid 0.20 | Compares points per second, favors productive pickup groups and diverts when scoring slows | Check the first 30 seconds, turns during large awards, and the saved score at 0:00. |
+| Hybrid | Compares points per second, favors productive pickup groups and diverts when scoring slows | Check the first 30 seconds, turns during large awards, and the saved score at 0:00. |
 
-Hybrid 0.19 and Hybrid 0.20 each have separate settings, initially **60% radius, 80% camera strength and reverse drag enabled**. These come from the supplied Xiaomi screenshots. Old unversioned Hybrid results appear under Hybrid 0.18. Each mode shows its own median, average, lowest and best points.
+Hybrid uses the points-based planner from 0.20. Fresh settings are **60% radius, 80% camera strength and reverse drag enabled**. The upgrade retains the existing Hybrid 0.20 settings and scores. A previous 0.18 or 0.19 Hybrid selection moves to Hybrid. Only explicitly saved tuning values missing from the current profile are copied. Circle settings stay unchanged. Scores recorded by retired modes keep their original labels in history and are excluded from the three current summaries.
 
-Circle and Hybrid 0.18 default to a 70% radius and 100% turn strength. Start with Circle to check turn direction. If the first turn goes left, enable **Reverse camera drag**. Lower strength for an overshoot or raise it for an undershoot. The radius slider adjusts the inward approach and the period of the subsequent turns. It is an estimate based on walking time. The app does not know the player's world coordinates.
+Circle defaults to a 70% radius and 100% turn strength. Start with Circle to check turn direction. If the first turn goes left, enable **Reverse camera drag**. Lower strength for an overshoot or raise it for an undershoot. The radius slider adjusts the inward approach and the period of the subsequent turns. It is an estimate based on walking time. The app does not know the player's world coordinates.
 
 ## Phone support
 
@@ -29,9 +39,7 @@ At startup the app checks the edges for black bars. Depending on the screen shap
 
 JVM tests exercise rendered interface templates at 1280 × 720, 1920 × 1080, 2160 × 1080, 2340 × 1080, 2400 × 1080, 2520 × 1080, 2712 × 1220 and 3200 × 1440. Physical-device compatibility, battery use and scoring remain unverified.
 
-## Testing Hybrid 0.20
-
-Start with the same radius, camera strength, camera direction, zoom and joystick settings in both Hybrid versions. Existing selections and saved results keep their original names. On an update, explicitly select **Hybrid 0.20**. Its statistics start separately.
+## Hybrid scoring and steering
 
 - **Scoring comes first.** Compare points earned over 2.2–4.2 seconds with recent points per second in the same run. A sustained scoring slowdown can prompt a diversion even while the ball grows. Good scoring can keep the controller on course when the size is unreadable. A missing score is unknown. A score threshold never ends a run.
 - **Pickup selection.** When a nearby visual type lines up with a change in scoring rate, give it a small preference or discount. Use separate score intervals, limit the adjustment to 24% in either direction and fade it over 14 seconds. Ignore visible bonus events when making that association. A pickup’s exact payout is unknown.
@@ -41,9 +49,7 @@ Start with the same radius, camera strength, camera direction, zoom and joystick
 - **Active streaks.** Rapid scoring can suppress routine camera movements. Growth can support a heading when recent scoring data is sparse. Look for both outlined lines of the Giant Snowman award at the center and sides, exclude matching blue lettering from pickup proposals and use the award as supporting evidence when points or size are increasing. This detects a post-collection banner. The planner cannot identify the reward from an unseen item or guarantee a particular multiplier.
 - **Starts and finishes.** Check the entrance sooner after the first backward step with the same button and title requirements. An apparent bonus immediately extends the route. Two consistent descending timer readings can correct a false extension. In the last two seconds, time the walking strokes around the predicted clock change and account for recent processing delay. At zero, a second contrast pass helps with blue scores. Uncertain results stay estimates. The service retains the 360 ms minimum capture interval.
 
-For a phone comparison, alternate consecutive batches of 0.19 and 0.20. Include every attempt. Record final points, points at 30 and 60 seconds, extra time, failed restarts and any mismatch in the local history. Compare the median and low scores alongside the mean and best. A recorded replay can validate reading and command timing. Only new phone runs can measure how steering changes the resulting score.
-
-## Hybrid 0.19 route planning shared with 0.20
+## Route planning
 
 - Each frame supplies up to 84 proposals. The planner evaluates chains of up to five distinct pickup cells. It discounts gaps, sharp reversals, risky terrain and repeated views of depleted lanes. It shortens the chain near the end and lengthens it again when the clock gains time.
 - The planner estimates object eligibility using apparent size, depth and snowball growth. The eligibility estimate continues to change above 1,000 cm. Oversized objects remain passable. A large object gets extra weight only when it appears to fit.
@@ -81,7 +87,7 @@ bash checks/run.sh
 gradle --no-daemon assembleDebug testDebugUnitTest lintDebug
 ```
 
-The JVM checks use the production Java decision engine, production HUD reader, synthetic playfields, interface templates and small local HUD fixtures. They run outside the Android app. The synthetic six-digit fixture combines observed glyphs. A separate recorded frame verifies the 323,550 finish. The 0.20 checks also use cropped award banners, timed growth traces and simulated timer shifts. The fixtures are outside the APK. Gradle has no separate Android unit test source set with test cases. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+The JVM checks use the production Java decision engine, production HUD reader, synthetic playfields, interface templates and small local HUD fixtures. They run outside the Android app. The synthetic six-digit fixture combines observed glyphs. A separate recorded frame verifies the 323,550 finish. The checks include cropped award banners, timed growth traces, simulated timer shifts, saved mode migration and Accessibility setup states. The fixtures are outside the APK. Gradle has no separate Android unit test source set with test cases. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
 A debug APK can update a previous installation only when both packages use the same signing key. GitHub-hosted runners may generate a different debug key. Preserve the existing key when updating an installation with local data.
 

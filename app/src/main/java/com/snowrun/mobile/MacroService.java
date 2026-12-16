@@ -5,6 +5,7 @@ import static com.snowrun.mobile.RunEngine.*;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.app.KeyguardManager;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.*;
 import android.hardware.HardwareBuffer;
@@ -12,12 +13,13 @@ import android.os.*;
 import android.view.*;
 import android.view.accessibility.*;
 import android.widget.Button;
+import android.widget.Toast;
 
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run V0.20. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run V0.21. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
     private static final float JOY_X = .214f, JOY_Y = .72f, JOY_RADIUS = .072f;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -25,6 +27,9 @@ public class MacroService extends AccessibilityService {
     private Button overlay;
     private SharedPreferences prefs;
     public static final String OVERLAY_ENABLED = "overlay_enabled";
+    // Display connection status in the activity without retaining a Service or Activity.
+    // Both components run on the main thread in the same process.
+    static AccessSetup.Connection connection = AccessSetup.Connection.IDLE;
     private boolean connected = false;
     private boolean active = false, busy = false;
     private long gestureUntil = 0;
@@ -122,15 +127,24 @@ public class MacroService extends AccessibilityService {
     private GameHud.Patterns patterns;
     private RunHistory history;
 
-    private Mode selected() {
-        return Mode.parse(prefs.getString(MODE_KEY, Mode.SMART.name()));
+    // Both the launcher and the service can be the first component after an upgrade.
+    static Mode selectedMode(SharedPreferences prefs) {
+        String saved = prefs.getString(MODE_KEY, Mode.SMART.name());
+        Mode selection = Mode.parse(saved);
+        if (Mode.retired(saved)) {
+            SharedPreferences.Editor change = prefs.edit();
+            for (var entry : Mode.migrateTuning(saved, prefs.getAll()).entrySet()) {
+                Object value = entry.getValue();
+                if (value instanceof Integer number) change.putInt(entry.getKey(), number);
+                else if (value instanceof Boolean flag) change.putBoolean(entry.getKey(), flag);
+            }
+            change.putString(MODE_KEY, selection.name()).apply();
+        }
+        return selection;
     }
 
     private String startLabel() {
-        Mode mode = selected();
-        return mode.adaptive() || mode == Mode.HYBRID
-                ? "START • " + mode.label
-                : "START 0.20 • " + mode.label;
+        return "START 0.21 • " + selectedMode(prefs).label;
     }
 
     private Frames frames;
@@ -139,6 +153,7 @@ public class MacroService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        connection = AccessSetup.Connection.IDLE;
         connected = false;
         h.removeCallbacks(overlayMonitor);
         stop("Reconnected");
@@ -147,6 +162,12 @@ public class MacroService extends AccessibilityService {
         prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         prefs.registerOnSharedPreferenceChangeListener(consentListener);
         if (!hasConsent()) {
+            Toast.makeText(
+                            this,
+                            "Open Snow Run Mobile and review the disclosure before enabling"
+                                + " Accessibility.",
+                            Toast.LENGTH_LONG)
+                    .show();
             disableSelf();
             return;
         }
@@ -158,11 +179,13 @@ public class MacroService extends AccessibilityService {
             patterns = new GameHud.Patterns(getAssets().open("hud.txt"));
             if (history == null) history = new RunHistory(getApplicationContext());
         } catch (Exception e) {
+            connection = AccessSetup.Connection.FAILED;
             stopSelf();
             return;
         }
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         connected = true;
+        connection = AccessSetup.Connection.CONNECTED;
         refreshOverlay();
         h.postDelayed(overlayMonitor, 500);
     }
@@ -208,7 +231,7 @@ public class MacroService extends AccessibilityService {
         generation++;
         busy = false;
         errors = 0;
-        Mode mode = selected();
+        Mode mode = selectedMode(prefs);
         frames =
                 new Frames(
                         new RunEngine(
@@ -656,13 +679,25 @@ public class MacroService extends AccessibilityService {
         stop("Interrupted");
     }
 
-    @Override
-    public void onDestroy() {
+    private void disconnect() {
+        if (connection == AccessSetup.Connection.CONNECTED)
+            connection = AccessSetup.Connection.IDLE;
         connected = false;
         h.removeCallbacks(overlayMonitor);
         stop("Disabled");
         if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(consentListener);
         removeOverlay();
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        disconnect();
+        return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        disconnect();
         vision.shutdown();
         super.onDestroy();
     }
@@ -738,17 +773,42 @@ final class RunEngine {
     enum Mode {
         SMART("Smart"),
         CIRCLE("Circle"),
-        HYBRID("Hybrid 0.18"),
-        ADAPTIVE("Hybrid 0.19"),
-        HYBRID_020("Hybrid 0.20");
+        // Preserve the published key for preferences and scores.
+        HYBRID_020("Hybrid");
 
         boolean adaptive() {
-            return this == ADAPTIVE || this == HYBRID_020;
+            return this == HYBRID_020;
         }
 
         String key(String key) {
-            if (this == HYBRID_020) return "hybrid020_" + key;
-            return this == ADAPTIVE ? "adaptive_" + key : key;
+            return adaptive() ? "hybrid020_" + key : key;
+        }
+
+        static boolean retired(String saved) {
+            return "HYBRID".equals(saved) || "ADAPTIVE".equals(saved);
+        }
+
+        // Copy only explicitly saved values, leaving Circle and newer Hybrid tuning intact.
+        static Map<String, Object> migrateTuning(String saved, Map<String, ?> stored) {
+            Map<String, Object> changes = new HashMap<>();
+            if (!retired(saved)) return changes;
+            String prefix = "ADAPTIVE".equals(saved) ? "adaptive_" : "";
+            for (String key : new String[] {RADIUS_KEY, GAIN_KEY, REVERSE_KEY}) {
+                String dest = HYBRID_020.key(key);
+                if (stored.containsKey(dest)) continue;
+                Object value = stored.get(prefix + key);
+                if (key.equals(REVERSE_KEY) ? value instanceof Boolean : value instanceof Integer)
+                    changes.put(dest, value);
+            }
+            return changes;
+        }
+
+        // Never apply selection migration to score history.
+        static String scoreLabel(String id) {
+            if ("HYBRID".equals(id)) return "Hybrid 0.18 (archived)";
+            if ("ADAPTIVE".equals(id)) return "Hybrid 0.19 (archived)";
+            for (Mode mode : values()) if (mode.name().equals(id)) return mode.label;
+            return "Unknown mode";
         }
 
         int radius() {
@@ -766,6 +826,7 @@ final class RunEngine {
         }
 
         static Mode parse(String s) {
+            if (retired(s)) return HYBRID_020;
             for (Mode m : values()) if (m.name().equals(s)) return m;
             return SMART;
         }
@@ -2492,7 +2553,6 @@ final class RunEngine {
 
     private Action orbit(Scene s, long now, long elapsed) {
         int center = LANES / 2;
-        boolean hybrid = mode == Mode.HYBRID;
         boolean nearEnd = elapsed >= 86_000;
         boolean earning = telemetry.earning(now);
         boolean lowScore = telemetry.slow(now);
@@ -2548,26 +2608,12 @@ final class RunEngine {
                     reverse ? .80f : blocked ? -.20f : -.63f);
         }
         if (productive) deflections = 0;
-        float target = 0;
-        double confidence = 0;
-        if (hybrid) {
-            Target t = chooseTarget(s, now, elapsed);
-            if (t != null) {
-                target = t.direction;
-                // Require a better chain before leaving a productive arc.
-                double scale = productive ? 11 : lowScore ? 5 : 8;
-                confidence = Math.min(1, t.score / scale);
-                if (nearEnd && t.base > 130) confidence = 1;
-                if (steerValid && target * lastSteer < -.18 && productive && !blocked)
-                    confidence *= .4;
-            }
-        }
         CirclePlan.Leg leg;
         if (adaptive != null) {
             Target route =
                     adaptive.choose(s, blockedUntil, now, elapsed, steerValid ? lastSteer : 0);
             leg = adaptive.next(circle, s, route, openSide(s), now, elapsed, limit);
-        } else leg = circle.next(s.growth, hybrid, target, confidence, productive, nearEnd, limit);
+        } else leg = circle.next(s.growth, nearEnd, limit);
         if (!available(s, laneFor(leg.steer), now)) {
             int lane = openLane(s, now);
             if (lane < 0) return arc(circle.avoid(escapeSide, escapeSide * .5f, true, limit), .85f);

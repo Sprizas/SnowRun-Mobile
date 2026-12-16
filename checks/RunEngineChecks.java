@@ -553,6 +553,35 @@ public final class RunEngineChecks {
             check(readSizePixels(fixture("size" + size)) == size, "Comma in size " + size);
     }
 
+    static void accessSetup() {
+        for (boolean listed : new boolean[] {true, false}) {
+            for (AccessSetup.Connection state : AccessSetup.Connection.values()) {
+                AccessSetup first = AccessSetup.evaluate(false, listed, state);
+                check(
+                        first == AccessSetup.CONSENT && !first.canOpenSettings(),
+                        "Consent is always first");
+                check(
+                        AccessSetup.evaluate(true, listed, state).canOpenSettings(),
+                        "Allow access to Android settings after consent");
+            }
+            check(
+                    AccessSetup.evaluate(true, listed, AccessSetup.Connection.CONNECTED)
+                            == AccessSetup.READY,
+                    "A live service handles a delayed list update");
+            check(
+                    AccessSetup.evaluate(true, listed, AccessSetup.Connection.FAILED)
+                            == AccessSetup.FAILED,
+                    "Distinguish a setup error from a missing grant");
+        }
+        check(
+                AccessSetup.evaluate(true, false, AccessSetup.Connection.IDLE) == AccessSetup.OFF,
+                "The grant must be enabled in Android");
+        check(
+                AccessSetup.evaluate(true, true, AccessSetup.Connection.IDLE)
+                        == AccessSetup.WAITING,
+                "A listed service can still be starting");
+    }
+
     static void circle() {
         check(Mode.parse(null) == Mode.SMART && Mode.parse("bad") == Mode.SMART, "Safe default");
         CirclePlan plan = new CirclePlan(70, 100);
@@ -560,7 +589,7 @@ public final class RunEngineChecks {
         long inward = 0;
         float quarter = 0;
         for (int n = 0; n < 4; n++) {
-            CirclePlan.Leg leg = plan.next(0, false, 0, 0, false, false, 1000);
+            CirclePlan.Leg leg = plan.next(0, false, 1000);
             if (n < 2) {
                 inward += leg.ms;
                 check(leg.yaw == 0, "Inward walk");
@@ -573,15 +602,13 @@ public final class RunEngineChecks {
         int pulses = 0;
         long lap = 0;
         for (int i = 0; i < 24; i++) {
-            CirclePlan.Leg leg = plan.next(0, false, 0, 0, false, false, 1000);
+            CirclePlan.Leg leg = plan.next(0, false, 1000);
             if (leg.yaw < 0) pulses++;
             lap += leg.ms;
         }
         check(pulses == 12 && Math.abs(lap - 19792) < 30, "Twelve counterturns in one nominal lap");
-        check(
-                plan.next(1, false, 0, 0, false, false, 1000).ms > 850,
-                "More clearance at larger sizes");
-        for (Mode mode : new Mode[] {Mode.CIRCLE, Mode.HYBRID, Mode.ADAPTIVE, Mode.HYBRID_020}) {
+        check(plan.next(1, false, 1000).ms > 850, "More clearance at larger sizes");
+        for (Mode mode : new Mode[] {Mode.CIRCLE, Mode.HYBRID_020}) {
             RunEngine e = ready(mode);
             for (int i = 0; i < 7; i++) {
                 int[] p = arena(i % 2 == 0 ? -1 : 0xffe8e8e8);
@@ -665,7 +692,7 @@ public final class RunEngineChecks {
         rr = t.finish(Mode.SMART);
         check(!rr.atZero && rr.score == 71000, "Early reads are estimates");
         t.reset(T);
-        rr = t.finish(Mode.HYBRID);
+        rr = t.finish(Mode.HYBRID_020);
         check(!rr.atZero && rr.score < 0, "An unreadable score is not a zero-point run");
         t.reset(T);
         t.update(T + 45_000, 0, 100);
@@ -681,7 +708,7 @@ public final class RunEngineChecks {
         expect(e.step(entrance(), -1, T + 4700), WAIT);
         int[] p = arena(-1);
         rect(p, 337, 93, 3, 14, 0xff111111);
-        e = ready(Mode.HYBRID);
+        e = ready(Mode.HYBRID_020);
         expect(e.step(p, 0, 90, 0, T), WAIT);
         rect(p, 331, 93, 14, 14, 0xff8af860);
         expect(e.step(p, 0, 90, 0, T + 400), MOVE);
@@ -696,7 +723,7 @@ public final class RunEngineChecks {
         for (int j = 0; j < 8; j++) expect(e.step(back, -1, T + 91500 + j * 500L), WAIT);
         RunTelemetry.Result rr = e.takeResult();
         check(
-                rr != null && rr.score == 301117 && rr.atZero && rr.mode == Mode.HYBRID,
+                rr != null && rr.score == 301117 && rr.atZero && rr.mode == Mode.HYBRID_020,
                 "One result at finish");
         int[] dim = frame(0xff707070);
         paste(dim, lobby, 370, 242);
@@ -730,19 +757,53 @@ public final class RunEngineChecks {
 
     static void adaptiveRoutes() throws Exception {
         check(
-                Mode.parse("HYBRID") == Mode.HYBRID && Mode.parse("ADAPTIVE") == Mode.ADAPTIVE,
-                "Distinct saved modes");
+                Mode.values().length == 3
+                        && Mode.values()[0] == Mode.SMART
+                        && Mode.values()[1] == Mode.CIRCLE
+                        && Mode.values()[2] == Mode.HYBRID_020,
+                "Only Smart, Circle and the current Hybrid can run");
+        for (Mode m : Mode.values()) {
+            check(Mode.parse(m.name()) == m, "Retain the selected mode");
+            check(Mode.scoreLabel(m.name()).equals(m.label), "Current score labels");
+        }
+        for (String old : new String[] {"HYBRID", "ADAPTIVE"}) {
+            check(Mode.parse(old) == Mode.HYBRID_020, "Upgrade a retired selection");
+            check(
+                    Mode.scoreLabel(old).contains(old.equals("HYBRID") ? "0.18" : "0.19"),
+                    "Keep retired scores separate");
+            String prefix = old.equals("HYBRID") ? "" : "adaptive_";
+            Mode m = Mode.HYBRID_020;
+            var stored =
+                    java.util.Map.of(
+                            prefix + RADIUS_KEY,
+                            77,
+                            prefix + GAIN_KEY,
+                            130,
+                            prefix + REVERSE_KEY,
+                            false,
+                            m.key(GAIN_KEY),
+                            81);
+            var changes = Mode.migrateTuning(old, stored);
+            check(
+                    changes.size() == 2
+                            && changes.get(m.key(RADIUS_KEY)).equals(77)
+                            && changes.get(m.key(REVERSE_KEY)).equals(false),
+                    "Only migrate missing tuning");
+            check(!changes.containsKey(m.key(GAIN_KEY)), "Never overwrite current preferences");
+            check(Mode.migrateTuning(m.name(), stored).isEmpty(), "Migration runs once");
+        }
+        check(Mode.migrateTuning("HYBRID", java.util.Map.of()).isEmpty(), "Keep Hybrid defaults");
         check(
-                Mode.ADAPTIVE.radius() == 60
-                        && Mode.ADAPTIVE.gain() == 80
-                        && !Mode.ADAPTIVE.key(GAIN_KEY).equals(Mode.HYBRID.key(GAIN_KEY)),
-                "Separate tuning");
+                Mode.migrateTuning("ADAPTIVE", java.util.Map.of(RADIUS_KEY, 55)).isEmpty(),
+                "Do not import Circle tuning for 0.19");
+        check(Mode.scoreLabel("other").equals("Unknown mode"), "Unknown history is not Smart");
+
         Scene s = new Scene();
         s.reset(.5);
         // Prefer a chain over an isolated close object until there is too little time left.
         s.offer(236, 165, 8, 0, .4);
         for (int i = 0; i < 5; i++) s.offer(435 + i * 2, 180 - 37 * i, 5, 0, .4);
-        AdaptivePlan planner = new AdaptivePlan(null);
+        AdaptivePlan planner = new AdaptivePlan(new HybridProgress());
         planner.reset();
         long[] block = new long[LANES];
         int[] view = new int[48];
@@ -825,10 +886,10 @@ public final class RunEngineChecks {
         check(planner.poor && !planner.chain, "Points have plateaued");
         CirclePlan orbit = new CirclePlan(60, 80);
         orbit.reset();
-        for (int i = 0; i < 5; i++) orbit.next(.4, true, 0, 0, false, false, 1000);
+        for (int i = 0; i < 5; i++) orbit.next(.4, false, 1000);
         CirclePlan.Leg leg = planner.next(orbit, s, null, 1, T + 4800, 4800, 1000);
         check(
-                leg.steer > 0 && leg.yaw > 0 && leg.ms <= 1000,
+                leg.steer > 0 && leg.yaw == 0 && leg.ms <= 1000,
                 "Moving correction during poor scoring");
         planner.forgetMotion();
         check(!planner.poor && !planner.chain, "Reacquire after menu");
@@ -1052,8 +1113,8 @@ public final class RunEngineChecks {
                 Mode.parse(v.name()) == v && v.radius() == 60 && v.gain() == 80 && v.adaptive(),
                 "Hybrid 0.20 has its own persistent mode");
         check(
-                !v.key(RADIUS_KEY).equals(Mode.ADAPTIVE.key(RADIUS_KEY))
-                        && !v.key(REVERSE_KEY).equals(Mode.HYBRID.key(REVERSE_KEY)),
+                !v.key(RADIUS_KEY).equals("adaptive_" + RADIUS_KEY)
+                        && !v.key(REVERSE_KEY).equals(Mode.CIRCLE.key(REVERSE_KEY)),
                 "Preserve settings for both prior Hybrid versions");
         int[] clear = frame(-1);
         for (int side : new int[] {RewardCues.CENTER, RewardCues.RIGHT, RewardCues.LEFT}) {
@@ -1118,7 +1179,7 @@ public final class RunEngineChecks {
         clock.reset(T);
         CirclePlan circle = new CirclePlan(60, 80);
         circle.reset();
-        for (int i = 0; i < 5; i++) circle.next(.4, true, 0, 0, false, false, 1000);
+        for (int i = 0; i < 5; i++) circle.next(.4, false, 1000);
         for (int i = 0; i <= 3; i++) {
             long now = T + i * 800;
             progress.observe(now, 62, 60 + i, 60 + i, now - 800);
@@ -1320,6 +1381,7 @@ public final class RunEngineChecks {
         fountain();
         sparseRoutes();
         readerReuse();
+        accessSetup();
         circle();
         telemetry();
         transitions();
