@@ -61,8 +61,11 @@ final class RunHistory {
     static final class Stats {
         private static final int MODES = RunEngine.Mode.values().length;
         final List<Row> latest = new ArrayList<>();
-        final long[] runs = new long[MODES], valid = new long[MODES], best = new long[MODES];
-        final double[] mean = new double[MODES];
+        final long[] runs = new long[MODES],
+                valid = new long[MODES],
+                best = new long[MODES],
+                lowest = new long[MODES];
+        final double[] mean = new double[MODES], median = new double[MODES];
     }
 
     private void run(Consumer<SQLiteDatabase> job) {
@@ -108,15 +111,30 @@ final class RunHistory {
                 });
     }
 
+    // Select just the middle row or pair. This works on the SQLite
+    // versions bundled with Android 11 without a percentile extension.
+    private static double median(SQLiteDatabase db, String mode, long count) {
+        long offset = (count - 1) / 2;
+        String rows = count % 2 == 0 ? "2" : "1";
+        try (Cursor c =
+                db.rawQuery(
+                        "SELECT AVG(points) FROM (SELECT points FROM runs"
+                                + " WHERE mode=? AND source!='estimate' AND points IS NOT NULL"
+                                + " ORDER BY points LIMIT ? OFFSET ?)",
+                        new String[] {mode, rows, Long.toString(offset)})) {
+            return c.moveToFirst() ? c.getDouble(0) : 0;
+        }
+    }
+
     void read(Consumer<Stats> callback) {
         run(
                 db -> {
                     Stats stats = new Stats();
                     try (Cursor c =
                             db.rawQuery(
-                                    "SELECT mode,COUNT(*),COUNT(p),AVG(p),MAX(p) FROM (SELECT"
-                                        + " mode,CASE WHEN source!='estimate' THEN points END AS p"
-                                        + " FROM runs) GROUP BY mode",
+                                    "SELECT mode,COUNT(*),COUNT(p),AVG(p),MAX(p),MIN(p) FROM"
+                                        + " (SELECT mode,CASE WHEN source!='estimate' THEN points"
+                                        + " END AS p FROM runs) GROUP BY mode",
                                     null)) {
                         while (c.moveToNext()) {
                             int i = RunEngine.Mode.parse(c.getString(0)).ordinal();
@@ -124,6 +142,9 @@ final class RunHistory {
                             stats.valid[i] = c.getLong(2);
                             stats.mean[i] = c.getDouble(3);
                             stats.best[i] = c.getLong(4);
+                            stats.lowest[i] = c.getLong(5);
+                            if (stats.valid[i] > 0)
+                                stats.median[i] = median(db, c.getString(0), stats.valid[i]);
                         }
                     }
                     try (Cursor c =

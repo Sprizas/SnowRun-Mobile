@@ -82,7 +82,7 @@ public class MainActivity extends Activity {
         TextView title = text("Snow Run Mobile", 28, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
-        TextView version = text("V0.19 • Experimental", 15, MUTED);
+        TextView version = text("V0.20 • Experimental", 15, MUTED);
         version.setGravity(Gravity.CENTER);
         layout.addView(version);
 
@@ -214,18 +214,23 @@ public class MainActivity extends Activity {
                     if (mode != Mode.SMART) addTuning(tuning, mode);
                     tuning.setVisibility(mode == Mode.SMART ? View.GONE : View.VISIBLE);
                     detail.setText(
-                            mode == Mode.SMART
-                                    ? "Visual pickup routes and obstacle recovery."
-                                    : mode == Mode.CIRCLE
-                                            ? "Walk inward and orbit the fountain with moving"
-                                                    + " camera turns."
-                                            : mode == Mode.ADAPTIVE
-                                                    ? "Plan pickup chains, adjust turns to scoring"
-                                                          + " and change course when points slow"
-                                                          + " down. These settings are saved"
-                                                          + " separately."
-                                                    : "Follow the circle and steer through"
-                                                          + " promising pickup groups.");
+                            switch (mode) {
+                                case SMART -> "Visual pickup routes and obstacle recovery.";
+                                case CIRCLE ->
+                                        "Walk inward and orbit the fountain with moving camera"
+                                                + " turns.";
+                                case HYBRID ->
+                                        "Follow the circle and steer through promising pickup"
+                                                + " groups.";
+                                case ADAPTIVE ->
+                                        "Plan pickup chains, adjust turns to scoring and change"
+                                            + " course when points slow down. These settings are"
+                                            + " saved separately.";
+                                case HYBRID_020 ->
+                                        "Stay on routes that earn points quickly. Change direction"
+                                            + " when scoring slows, even if the ball keeps growing."
+                                            + " Settings and scores are separate.";
+                            });
                 });
         group.check(group.getChildAt(current.ordinal()).getId());
     }
@@ -236,7 +241,7 @@ public class MainActivity extends Activity {
         CheckBox reverse = new CheckBox(this);
         reverse.setText("Reverse camera drag");
         reverse.setTextColor(Color.WHITE);
-        reverse.setChecked(prefs.getBoolean(mode.key(REVERSE_KEY), mode == Mode.ADAPTIVE));
+        reverse.setChecked(prefs.getBoolean(mode.key(REVERSE_KEY), mode.adaptive()));
         reverse.setOnCheckedChangeListener(
                 (b, on) -> prefs.edit().putBoolean(mode.key(REVERSE_KEY), on).apply());
         tuning.addView(reverse);
@@ -284,8 +289,11 @@ public class MainActivity extends Activity {
                                         ? "No final readings"
                                         : String.format(
                                                 Locale.getDefault(),
-                                                "Average %,.0f  •  Best %,d",
+                                                "Median %,.1f  •  Average %,.0f\n"
+                                                        + "Lowest %,d  •  Best %,d",
+                                                stats.median[i],
                                                 stats.mean[i],
+                                                stats.lowest[i],
                                                 stats.best[i]);
                         results.addView(
                                 text(
@@ -302,8 +310,8 @@ public class MainActivity extends Activity {
                     results.addView(
                             text(
                                     "The last score seen at 0:00 can still be changing. Earlier"
-                                        + " readings are estimates and are excluded from averages"
-                                        + " and best scores. Tap a recent result to correct it.",
+                                            + " readings are estimates and are excluded from these"
+                                            + " statistics. Tap a recent result to correct it.",
                                     14,
                                     MUTED));
                     if (stats.latest.isEmpty()) return;

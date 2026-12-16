@@ -17,7 +17,7 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run V0.19. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run V0.20. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
     private static final float JOY_X = .214f, JOY_Y = .72f, JOY_RADIUS = .072f;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -128,9 +128,9 @@ public class MacroService extends AccessibilityService {
 
     private String startLabel() {
         Mode mode = selected();
-        return mode == Mode.ADAPTIVE || mode == Mode.HYBRID
+        return mode.adaptive() || mode == Mode.HYBRID
                 ? "START • " + mode.label
-                : "START 0.19 • " + mode.label;
+                : "START 0.20 • " + mode.label;
     }
 
     private Frames frames;
@@ -221,7 +221,7 @@ public class MacroService extends AccessibilityService {
                                 prefs.getInt(mode.key(RADIUS_KEY), mode.radius()),
                                 prefs.getInt(mode.key(GAIN_KEY), mode.gain())),
                         patterns,
-                        prefs.getBoolean(mode.key(REVERSE_KEY), mode == Mode.ADAPTIVE));
+                        prefs.getBoolean(mode.key(REVERSE_KEY), mode.adaptive()));
         showState(State.APPROACH);
         schedule(450);
     }
@@ -524,9 +524,9 @@ public class MacroService extends AccessibilityService {
                     if (region(layout, 1260f / 2712, 296f / 1220, 1455f / 2712, 322f / 1220)) {
                         sizeCanvas.drawBitmap(software, sourceRect, sizeRect, filter);
                         sizeBitmap.getPixels(hud, 0, OCR_W, 0, 0, OCR_W, OCR_H);
-                        size = reader.read(hud);
+                        size = reader.read(hud, engine.allowLargeLabel());
                     }
-                    score = labels.score(input);
+                    score = labels.score(input, seconds == 0 && engine.mode == Mode.HYBRID_020);
                 }
             }
             State before = engine.state;
@@ -739,18 +739,24 @@ final class RunEngine {
         SMART("Smart"),
         CIRCLE("Circle"),
         HYBRID("Hybrid 0.18"),
-        ADAPTIVE("Hybrid 0.19");
+        ADAPTIVE("Hybrid 0.19"),
+        HYBRID_020("Hybrid 0.20");
+
+        boolean adaptive() {
+            return this == ADAPTIVE || this == HYBRID_020;
+        }
 
         String key(String key) {
+            if (this == HYBRID_020) return "hybrid020_" + key;
             return this == ADAPTIVE ? "adaptive_" + key : key;
         }
 
         int radius() {
-            return this == ADAPTIVE ? 60 : CirclePlan.DEFAULT_RADIUS;
+            return adaptive() ? 60 : CirclePlan.DEFAULT_RADIUS;
         }
 
         int gain() {
-            return this == ADAPTIVE ? 80 : CirclePlan.DEFAULT_GAIN;
+            return adaptive() ? 80 : CirclePlan.DEFAULT_GAIN;
         }
 
         final String label;
@@ -831,11 +837,16 @@ final class RunEngine {
     private final CirclePlan circle;
     private final AdaptivePlan adaptive;
     private boolean cameraMoved;
-    private final RunTelemetry telemetry = new RunTelemetry();
+    private final RunTelemetry telemetry;
+    private final HybridProgress progress;
     private RunTelemetry.Result completed;
     private long lastTap;
     private int taps;
     private boolean rewardsSeen, returned;
+
+    boolean allowLargeLabel() {
+        return progress != null && state == State.RUN && measuredSize >= 800;
+    }
 
     boolean needsHud() {
         return (state != State.APPROACH || returned) && state != State.ENTER;
@@ -877,7 +888,9 @@ final class RunEngine {
             int gain) {
         this.mode = mode;
         circle = new CirclePlan(radius, gain);
-        adaptive = mode == Mode.ADAPTIVE ? new AdaptivePlan() : null;
+        progress = mode == Mode.HYBRID_020 ? new HybridProgress() : null;
+        adaptive = mode.adaptive() ? new AdaptivePlan(progress) : null;
+        telemetry = new RunTelemetry(progress != null);
         this.start = start;
         this.menu = menu;
         this.running = running;
@@ -966,7 +979,9 @@ final class RunEngine {
                     return tap;
                 }
                 if (age > APPROACH_LIMIT) return stop("No Start Run");
-                if (approached) return delay(400);
+                // The entrance panel can be brief. Respect the service's capture
+                // floor, but leave room for processing after the backward step.
+                if (approached) return delay(progress != null ? 275 : 400);
                 approached = true;
                 return move(0, 1, 550);
             case ENTER:
@@ -1076,6 +1091,10 @@ final class RunEngine {
         }
         if (telemetry.atZero()) return delay(telemetry.finishDelay(now));
         frameSize = size;
+        if (progress != null) {
+            progress.observe(now, points, size, measuredSize, sizeSeenAt);
+            if (!progress.accepted) frameSize = -1;
+        }
         long elapsed = telemetry.routeTime(now);
         Action a = navigate(px, now, elapsed);
         if (telemetry.finalSeconds(now) && a.kind == Kind.MOVE && a.y < 0)
@@ -1303,6 +1322,7 @@ final class RunEngine {
         final Candidate[] items = new Candidate[LANES * PER_LANE];
         final Target best = new Target();
         double growth, ahead;
+        int snowman;
         int n;
 
         Scene() {
@@ -1311,6 +1331,7 @@ final class RunEngine {
 
         void reset(double growth) {
             this.growth = growth;
+            snowman = 0;
             Arrays.fill(risk, 0);
             Arrays.fill(loot, 0);
             Arrays.fill(count, 0);
@@ -1642,11 +1663,31 @@ final class RunEngine {
         }
 
         private int softRead(int threshold) {
+            return softRead(threshold, false);
+        }
+
+        // A star may cover "Size" while all four digits, the comma and "cm"
+        // remain visible. Recover only the complete, right-aligned number.
+        int read(int[] pixels, boolean allowLarge) {
+            int normal = read(pixels);
+            if (normal >= 0 || !allowLarge || pixels.length != intensity.length) return normal;
+            int found = -1, votes = 0;
+            for (int threshold = 170; threshold <= 220; threshold += 5) {
+                int value = softRead(threshold, true);
+                if (value < 1000) continue;
+                if (found >= 0 && value != found) return -1;
+                found = value;
+                votes++;
+            }
+            return votes >= 2 ? found : -1;
+        }
+
+        private int softRead(int threshold, boolean large) {
             Arrays.fill(col, 0);
             for (int y = 0; y < OCR_H; y++)
                 for (int x = 0; x < OCR_W; x++) if (intensity[y * OCR_W + x] > threshold) col[x]++;
             int n = 0;
-            for (int x = 0; x < OCR_W; ) {
+            for (int x = large ? 48 : 0; x < OCR_W; ) {
                 if (col[x] <= 1) {
                     x++;
                     continue;
@@ -1655,11 +1696,24 @@ final class RunEngine {
                 left[n] = x;
                 while (x < OCR_W && col[x] > 1) x++;
                 right[n] = x - 1;
-                n++;
+                if (!large || x - left[n] > 1) n++;
             }
-            if (n < 8) return -1;
+            int start = large ? n - 7 : 0;
+            if (large) {
+                if (start < 0
+                        || left[start] < 54
+                        || left[start] > 84
+                        || left[n - 2] < 139
+                        || right[n - 1] < 173
+                        || right[n - 1] > 193
+                        || left[n - 2] - right[n - 3] < 6
+                        || left[n - 2] - right[n - 3] > 17) return -1;
+                for (int k = start + 1; k < n - 2; k++) {
+                    if (left[k] - right[k - 1] > 9) return -1;
+                }
+            } else if (n < 8) return -1;
             int size = 0;
-            for (int i = 0; i < n; i++) {
+            for (int i = start; i < n; i++) {
                 int lo = left[i], width = right[i] - lo;
                 int top = OCR_H, bottom = -1;
                 for (int y = 0; y < OCR_H; y++)
@@ -1670,7 +1724,7 @@ final class RunEngine {
                             break;
                         }
                 int height = bottom - top;
-                if (n == 12 && i == 6) {
+                if (large ? i == start + 1 : n == 12 && i == 6) {
                     if (top < 14 || height > 9 || width > 7) return -1;
                     continue;
                 }
@@ -1688,8 +1742,8 @@ final class RunEngine {
                     }
                 // Validate both fixed parts of the label. Each digit has
                 // to be a close match and clearly beat its runner-up.
-                if (i < 5 || i >= n - 2) {
-                    if (distance(i < 5 ? i : 7 + i - n) > 180) return -1;
+                if ((!large && i < 5) || i >= n - 2) {
+                    if (distance(!large && i < 5 ? i : 7 + i - n) > 180) return -1;
                     continue;
                 }
                 int best = Integer.MAX_VALUE, second = best, digit = -1;
@@ -1781,6 +1835,16 @@ final class RunEngine {
     }
 
     private void updateSize(long now) {
+        if (progress != null) {
+            if (frameSize >= 0) {
+                if (frameSize < measuredSize) {
+                    paceAnchor = -1;
+                    productiveUntil = 0;
+                }
+                acceptSize(now);
+            }
+            return;
+        }
         if (frameSize < 0) {
             pendingSize = -1;
             return;
@@ -1808,6 +1872,10 @@ final class RunEngine {
             }
         }
         pendingSize = -1;
+        acceptSize(now);
+    }
+
+    private void acceptSize(long now) {
         if (measuredSize < 0 || frameSize > measuredSize) {
             lastGrowth = now;
             escapeCount = 0;
@@ -1997,6 +2065,7 @@ final class RunEngine {
         if (adaptive != null && measuredSize > 1000)
             capacity += .65 * (1 - Math.exp(-(measuredSize - 1000) / 1000.0));
         s.reset(growth);
+        if (progress != null) s.snowman = RewardCues.snowman(p);
         projectBall(growth);
         Arrays.fill(mask, (byte) 0);
         Arrays.fill(oversize, false);
@@ -2153,6 +2222,8 @@ final class RunEngine {
             // Thin trunks can be much smaller than the obstacle detector's
             // field of view. Avoid chasing them, leaving nearby pickups eligible.
             if (h >= 12 && h >= w && tail >= 14 && brown * 4 >= tail * 3) continue;
+            if (s.snowman != 0 && ice * 2 >= tail && RewardCues.textAt(s.snowman, x, base))
+                continue;
             if (color == 1 && blueBanner(p, tail, minX * 2, minY * 2, maxX * 2, base)) continue;
             // Reject gold pickup stars near the score and blue combo text
             // clipped by the HUD. Don't let a ribbon at the mask edge become
@@ -2438,6 +2509,7 @@ final class RunEngine {
         boolean blocked =
                 s.risk[center] >= MAX_LANE_RISK || lastLane >= 0 && s.risk[lastLane] >= .84;
         long limit = telemetry.finalSeconds(now) ? 315 : 1000;
+        if (progress != null && progress.resample) limit = Math.min(limit, 610);
         if ((jam || blocked || dry) && now - correctedAt >= (jam ? 950 : blocked ? 720 : 2100)) {
             if (adaptive != null) adaptive.forgetMotion();
             rememberFailure(now);
@@ -2521,7 +2593,15 @@ final class RunEngine {
         recallFailures(px, now);
         if (adaptive != null) {
             boolean sparse = weakRoute(scene, now) || sizeFresh(now) && now - lastGrowth >= 2500;
-            adaptive.observe(px, telemetry, now, productive(now), sparse, motion, cameraMoved);
+            adaptive.observe(
+                    px,
+                    telemetry,
+                    now,
+                    productive(now),
+                    sparse,
+                    motion,
+                    cameraMoved,
+                    scene.snowman);
             adaptive.recall(scene, view, now, grew || telemetry.gain(now));
         }
         if (mode != Mode.SMART) return orbit(scene, now, elapsed);

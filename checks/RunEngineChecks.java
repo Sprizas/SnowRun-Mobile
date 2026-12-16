@@ -581,7 +581,7 @@ public final class RunEngineChecks {
         check(
                 plan.next(1, false, 0, 0, false, false, 1000).ms > 850,
                 "More clearance at larger sizes");
-        for (Mode mode : new Mode[] {Mode.CIRCLE, Mode.HYBRID, Mode.ADAPTIVE}) {
+        for (Mode mode : new Mode[] {Mode.CIRCLE, Mode.HYBRID, Mode.ADAPTIVE, Mode.HYBRID_020}) {
             RunEngine e = ready(mode);
             for (int i = 0; i < 7; i++) {
                 int[] p = arena(i % 2 == 0 ? -1 : 0xffe8e8e8);
@@ -742,7 +742,7 @@ public final class RunEngineChecks {
         // Prefer a chain over an isolated close object until there is too little time left.
         s.offer(236, 165, 8, 0, .4);
         for (int i = 0; i < 5; i++) s.offer(435 + i * 2, 180 - 37 * i, 5, 0, .4);
-        AdaptivePlan planner = new AdaptivePlan();
+        AdaptivePlan planner = new AdaptivePlan(null);
         planner.reset();
         long[] block = new long[LANES];
         int[] view = new int[48];
@@ -788,7 +788,7 @@ public final class RunEngineChecks {
         check(
                 run.bonus(T + 650) && AdaptivePlan.horizon(run.routeTime(T + 650)) > 1,
                 "Bonus extends horizon");
-        planner.observe(frame(-1), run, T + 650, false, false, 18, false);
+        planner.observe(frame(-1), run, T + 650, false, false, 18, false, 0);
         s.offer(439, 160, 6, 0, .4);
         check(planner.choose(s, block, T + 650, 4000, 0).direction < 0, "Brief award association");
         check(
@@ -816,11 +816,11 @@ public final class RunEngineChecks {
         run.reset(T);
         int[] clear = frame(-1);
         for (int i = 0; i < 3; i++) run.update(T + i * 800, 90 - i, 100 + i * 100);
-        planner.observe(clear, run, T + 1600, false, false, 28, false);
+        planner.observe(clear, run, T + 1600, false, false, 28, false, 0);
         check(planner.chain && !planner.poor, "Protect continuous gains");
         for (int i = 3; i < 7; i++) {
             run.update(T + i * 800, 90 - i, 300);
-            planner.observe(clear, run, T + i * 800, false, false, 28, false);
+            planner.observe(clear, run, T + i * 800, false, false, 28, false, 0);
         }
         check(planner.poor && !planner.chain, "Points have plateaued");
         CirclePlan orbit = new CirclePlan(60, 80);
@@ -843,6 +843,7 @@ public final class RunEngineChecks {
                             ? RewardCues.TIME
                             : name.equals("combo") ? RewardCues.COMBO : RewardCues.MULTIPLIER;
             check(cues.read(p) == kind, "Award banner " + name);
+            check(RewardCues.snowman(p) == 0, "Other banners are not snowman awards");
         }
         GameHud reader =
                 new GameHud(
@@ -889,6 +890,312 @@ public final class RunEngineChecks {
                         physical.getWidth() * WIDTH / layout.w,
                         physical.getHeight() * HEIGHT / layout.h)
                 .getRGB(0, 0, WIDTH, HEIGHT, null, 0, WIDTH);
+    }
+
+    static void pointsFirst() throws Exception {
+        HybridProgress p = new HybridProgress();
+        AdaptivePlan planner = new AdaptivePlan(p);
+        RunTelemetry t = new RunTelemetry(true);
+        planner.reset();
+        t.reset(T);
+        int[] clear = frame(-1);
+        for (int i = 0; i <= 4; i++) {
+            long now = T + i * 800;
+            p.observe(now, 6400, 330 + 30 * i, 300 + 30 * i, now - 800);
+            t.update(now, 90 - i, 6400);
+            planner.observe(clear, t, now, true, false, 28, false, 0);
+        }
+        check(
+                p.burst(T + 3200) && p.weak(T + 3200) && planner.poor && !planner.chain,
+                "Growing 37.5 cm per second cannot hide a flat score");
+        for (int i = 5; i <= 8; i++) {
+            long now = T + i * 800;
+            long score = 6400 + (i - 4) * 900;
+            p.observe(now, score, -1, 450, T + 3200);
+            t.update(now, 90 - i, score);
+            planner.observe(clear, t, now, false, true, 14, false, 0);
+        }
+        check(
+                p.earning(T + 6400) && planner.chain && !planner.poor,
+                "High points per second protect a route when the size is hidden");
+        planner.reset();
+        for (int i = 0; i <= 9; i++) {
+            long now = T + i * 800;
+            long points = 8000 + Math.min(i, 4) * 400 + Math.max(0, i - 4) * 10;
+            p.observe(now, points, 600 + i * 20, 580 + i * 20, now - 800);
+        }
+        check(p.weak(T + 7200), "Sustained low returns trigger a diversion even with growing size");
+        p.observe(T + 9200, -1, -1, 780, T + 7200);
+        check(!p.weak(T + 9200), "A hidden score does not extend an old slowdown");
+        planner.reset();
+        t.reset(T);
+        Scene s = new Scene();
+        s.reset(.65);
+        s.offer(239, 150, 5, AdaptivePlan.ICE, .45);
+        s.offer(439, 150, 5.25, AdaptivePlan.ICE, .45);
+        long[] block = new long[LANES];
+        planner.recall(s, new int[48], T, false);
+        check(
+                planner.choose(s, block, T, 30000, 0).direction > 0,
+                "Higher-value pickup at the same distance");
+        s.items[0].type = AdaptivePlan.GOLD;
+        for (int i = 0; i <= 6; i++) {
+            long now = T + i * 800;
+            long score = 100 + Math.min(i, 3) * 10 + Math.max(0, i - 3) * 60;
+            p.observe(now, score, -1, 900, T);
+            t.update(now, 90 - i, score);
+            planner.observe(clear, t, now, false, false, 24, false, 0);
+            planner.dispatched(s, -.4f, now);
+        }
+        check(
+                p.feedback > 0 && planner.choose(s, block, T + 4800, 34800, 0).direction < 0,
+                "Prefer a nearby type after faster scoring");
+        check(
+                planner.choose(s, block, T + 20000, 50000, 0).direction > 0,
+                "Score preference expires");
+        planner.reset();
+        check(
+                planner.choose(s, block, T + 6000, 36000, 0).direction > 0,
+                "Reset point associations");
+        SizeReader reader = new SizeReader();
+        check(
+                reader.read(fixture("coveredLabel"), false) < 0,
+                "A covered prefix cannot initialize a run");
+        check(
+                reader.read(fixture("coveredLabel"), true) == 1381,
+                "Read a complete number behind an award");
+        check(reader.read(fixture("coveredDigits"), true) < 0, "Never invent a covered digit");
+    }
+
+    // Same observation times as the 55 and 25 ms replays of the second recorded run.
+    // Keep every occluded frame in the test. Only the acceptance rule changes.
+    static void recordedGrowth() {
+        int[][] times = {
+            {
+                192392, 193177, 193967, 194757, 195543, 196335, 197324, 198317, 199310, 200299,
+                201294, 202079, 203156, 204236, 205023, 205810, 206598
+            },
+            {
+                191773, 192722, 193801, 194881, 195834, 196788, 197738, 198689, 199640, 200590,
+                201336, 202079, 202826, 203905, 204651, 205396
+            }
+        };
+        int[][] sizes = {
+            {1178, -1, -1, 1292, -1, 1386, -1, 1570, 1624, 1747, -1, -1, -1, 1931, 2028, -1, 2053},
+            {1155, -1, 1254, 1297, 1369, 1402, -1, -1, 1641, 1760, -1, -1, -1, 1927, 2006, 2037}
+        };
+        for (int i = 0; i < times.length; i++) {
+            HybridProgress p = new HybridProgress();
+            int cm = sizes[i][0];
+            long at = times[i][0];
+            for (int n = 1; n < times[i].length; n++) {
+                int next = sizes[i][n];
+                p.observe(times[i][n], -1, next, cm, at);
+                if (next < 0) check(!p.accepted, "Do not replace a covered size");
+                if (next > cm + 35 && !p.accepted) check(p.resample, "Verify a jump sooner");
+                if (p.accepted) {
+                    cm = next;
+                    at = times[i][n];
+                }
+            }
+            check(cm == (i == 0 ? 2053 : 2037), "Keep up with the recorded growth sequence");
+        }
+    }
+
+    static void growthTracking() {
+        HybridProgress p = new HybridProgress();
+        p.reset();
+        p.observe(T, 46451, 1175, -1, 0);
+        check(!p.accepted, "Wait for a second label to start tracking");
+        p.observe(T + 750, 46800, 1178, -1, 0);
+        check(p.accepted, "Start with a confirmed size");
+        p.observe(T + 1500, 49000, 9178, 1178, T + 750);
+        check(!p.accepted && !p.burst(T + 1500), "Reject a one-frame inflated label");
+        p.observe(T + 2200, -1, 1292, 1178, T + 750);
+        check(!p.accepted, "An unrelated spike cannot confirm a jump");
+        p.observe(T + 3000, -1, -1, 1178, T + 750);
+        check(!p.accepted, "No invented sizes during a star animation");
+        p.observe(T + 3800, -1, 1386, 1178, T + 750);
+        check(p.accepted, "Two rising labels separated by an occlusion agree");
+        p.observe(T + 4600, 129715, 1570, 1386, T + 3800);
+        check(!p.accepted, "Score jumps alone cannot increase capacity");
+        p.observe(T + 5600, -1, 1624, 1386, T + 3800);
+        check(p.accepted && p.burst(T + 5600), "Recognize rapid growth despite missing points");
+        p.observe(T + 6600, 130000, 9000, 1624, T + 5600);
+        p.observe(T + 7600, 140000, 9001, 1624, T + 5600);
+        check(!p.accepted, "An impossible growth rate cannot pass even with similar digits");
+        p.observe(T + 10800, 145000, 1747, 1624, T + 5600);
+        check(!p.accepted, "Pending readings expire");
+        p.reset();
+        p.observe(T, 6414, 638, 638, T - 800);
+        p.observe(T + 780, 6414, 639, 638, T);
+        p.observe(T + 1550, 6300, 633, 639, T + 780);
+        check(!p.accepted && !p.weak(T + 1550), "One decline never triggers recovery");
+        p.observe(T + 2380, 6064, 620, 639, T + 780);
+        check(p.accepted && p.weak(T + 2380), "Sustained score and size loss");
+        p.observe(T + 3200, 7100, 651, 620, T + 2380);
+        check(!p.weak(T + 3200) && p.burst(T + 3200), "End a diversion on renewed progress");
+        p.reset();
+        for (int i = 0; i < 6; i++) p.observe(T + i * 780, -1, 620, 620, T + i * 780 - 780);
+        check(!p.weak(T + 3900) && !p.burst(T + 3900), "Missing scores do not prove a loss");
+        p.observe(T + 4700, 100, 62, 620, T + 3900);
+        p.observe(T + 5500, 100, 63, 620, T + 3900);
+        check(!p.accepted, "Reject missing leading digits while the anchor is fresh");
+        p.observe(T + 6400, 100, 63, 620, T + 3900);
+        p.observe(T + 7350, 110, 67, 620, T + 3900);
+        check(p.accepted, "Two recent consistent readings repair a stale anchor");
+    }
+
+    static void hybrid020() throws Exception {
+        Mode v = Mode.HYBRID_020;
+        check(
+                Mode.parse(v.name()) == v && v.radius() == 60 && v.gain() == 80 && v.adaptive(),
+                "Hybrid 0.20 has its own persistent mode");
+        check(
+                !v.key(RADIUS_KEY).equals(Mode.ADAPTIVE.key(RADIUS_KEY))
+                        && !v.key(REVERSE_KEY).equals(Mode.HYBRID.key(REVERSE_KEY)),
+                "Preserve settings for both prior Hybrid versions");
+        int[] clear = frame(-1);
+        for (int side : new int[] {RewardCues.CENTER, RewardCues.RIGHT, RewardCues.LEFT}) {
+            int[] img = clear.clone();
+            boolean center = side == RewardCues.CENTER, right = side == RewardCues.RIGHT;
+            int[] patch =
+                    fixture(center ? "snowmanCenter" : right ? "snowmanRight" : "snowmanLeft");
+            int x = center ? 245 : right ? 426 : 63, y = center ? 36 : 133;
+            for (int row = 0; row < 77; row++)
+                System.arraycopy(patch, row * 188, img, (y + row) * WIDTH + x, 188);
+            check(RewardCues.snowman(img) == side, "Recognize the two-line award in motion");
+            check(
+                    RewardCues.textAt(side, x + 80, y + 52) && !RewardCues.textAt(side, 132, 95),
+                    "Localize the award");
+        }
+        for (String name : new String[] {"comboCenter", "bonusRight"}) {
+            int[] img = clear.clone(), patch = fixture(name);
+            boolean right = name.equals("bonusRight");
+            int x = right ? 426 : 245, y = right ? 133 : 36;
+            for (int row = 0; row < 77; row++)
+                System.arraycopy(patch, row * 188, img, (y + row) * WIDTH + x, 188);
+            check(RewardCues.snowman(img) == 0, "One line cannot count as two " + name);
+        }
+        check(RewardCues.snowman(frame(0xff03baff)) == 0, "Cyan ice alone is not a banner");
+        GameHud hud =
+                new GameHud(
+                        new GameHud.Patterns(
+                                new java.io.FileInputStream("app/src/main/assets/hud.txt")));
+        for (int points : new int[] {77086, 323550, 19714}) {
+            int[] strip = fixture("final" + points);
+            check(
+                    hud.seconds(strip) == 0 && hud.score(strip, true) == points,
+                    "Recorded final " + points);
+        }
+        check(hud.score(fixture("scoreoccluded"), true) < 0, "Do not guess obscured scores");
+        check(hud.score(fixture("final77086"), false) < 0, "Leave the comparison reader unchanged");
+
+        HybridProgress progress = new HybridProgress();
+        AdaptivePlan planner = new AdaptivePlan(progress);
+        planner.reset();
+        Scene s = new Scene();
+        s.reset(.18);
+        s.offer(226, 150, 6, 0, .35);
+        s.offer(438, 150, 5.3, 0, .35);
+        s.offer(463, 149, 5, 0, .35);
+        long[] block = new long[LANES];
+        planner.recall(s, new int[48], T, false);
+        check(planner.choose(s, block, T, 10000, 0).direction > 0, "Sweep nearby distinct cells");
+        s.items[2].cell = s.items[1].cell;
+        check(
+                planner.choose(s, block, T, 10000, 0).direction < 0,
+                "Do not reward a fragment twice");
+        s.reset(.1);
+        s.offer(220, 150, 6, 0, .35);
+        s.offer(458, 150, 9, 0, .95);
+        check(planner.choose(s, block, T, 9000, 0).direction < 0, "Early eligibility margin");
+        s.reset(.9);
+        s.offer(220, 150, 6, 0, .35);
+        s.offer(458, 150, 9, 0, .78);
+        check(planner.choose(s, block, T, 67000, 0).direction > 0, "Expand eligibility later");
+        RunTelemetry clock = new RunTelemetry(true);
+        clock.reset(T);
+        CirclePlan circle = new CirclePlan(60, 80);
+        circle.reset();
+        for (int i = 0; i < 5; i++) circle.next(.4, true, 0, 0, false, false, 1000);
+        for (int i = 0; i <= 3; i++) {
+            long now = T + i * 800;
+            progress.observe(now, 62, 60 + i, 60 + i, now - 800);
+            clock.update(now, 90 - i, 62);
+            planner.observe(clear, clock, now, false, false, 18, false, 0);
+        }
+        check(planner.poor && !planner.chain, "Moving while scoring stalls");
+        CirclePlan.Leg leg = planner.next(circle, s, null, 1, T + 2400, 2400, 1000);
+        check(leg.steer > .15 && leg.yaw == 0, "A diversion starts with the joystick");
+        progress.observe(T + 3150, 421, 96, 63, T + 2400);
+        clock.update(T + 3150, 87, 421);
+        planner.observe(clear, clock, T + 3150, true, false, 18, false, RewardCues.RIGHT);
+        check(planner.chain && !planner.poor, "Protect a fast chain even after a plateau");
+        leg = planner.next(circle, s, null, -1, T + 3150, 3150, 1000);
+        check(leg.yaw == 0 && leg.steer > 0, "Hold course through the animation");
+        planner.reset();
+        check(!progress.burst(T + 3200) && !planner.chain, "Do not carry chains between runs");
+        // A single bad clock read in the fourth 0.19 run looked like a five-second award.
+        clock.reset(T);
+        clock.update(T + 37182, 53, -1);
+        clock.update(T + 38258, 57, -1);
+        check(clock.bonus(T + 38258), "Respond immediately to a possible time award");
+        clock.update(T + 39332, 51, -1);
+        clock.update(T + 40033, 51, -1);
+        check(clock.routeTime(T + 40033) < 37000, "Repeated low digits cannot cancel bonus time");
+        clock.update(T + 41143, 49, -1);
+        check(clock.routeTime(T + 41143) == 41000, "Resume after two consistent descending ticks");
+        clock.update(T + 89153, 1, -1);
+        check(clock.finalSeconds(T + 89153), "An earlier bad clock cannot hide the finish");
+        clock.reset(T);
+        clock.update(T + 37000, 53, -1);
+        clock.update(T + 38000, 57, -1);
+        clock.update(T + 39000, 51, -1);
+        clock.update(T + 40000, 55, -1);
+        clock.update(T + 41000, 49, -1);
+        check(clock.routeTime(T + 41000) == 36000, "A genuine bonus survives isolated bad digits");
+        clock.update(T + 42000, 27, -1);
+        clock.update(T + 43000, 26, -1);
+        check(clock.routeTime(T + 43000) == 38000, "Do not shorten the base run");
+        clock.reset(T);
+        clock.update(T + 88000, 2, 18500);
+        clock.update(T + 88920, 1, 19000);
+        clock.update(T + 89980, 1, 19640);
+        long stroke = clock.strokeDuration(T + 89980);
+        check(stroke >= 500 && stroke <= 600, "A late 0:01 aims for settled digits");
+        clock.update(T + 90530, 0, 19714);
+        check(clock.finish(v).atZero, "A small clock shift preserves the finish interval");
+        clock.reset(T);
+        clock.update(T + 89900, 1, 100000);
+        clock.update(T + 90040, 0, 101000);
+        check(!clock.finish(v).atZero, "A single early changing score remains an estimate");
+        clock.reset(T);
+        // Timestamps relative to the final timer tick in the third 0.18 Hybrid clip.
+        clock.update(T + 89558, 1, 220715);
+        clock.update(T + 90015, 0, 222028);
+        check(clock.finishDelay(T + 90015) + 70 >= 520, "Leave time for a still-changing score");
+        clock.update(T + 90592, 0, 222353);
+        RunTelemetry.Result finalTick = clock.finish(v);
+        check(
+                finalTick.atZero && finalTick.score == 222353,
+                "Keep the last points in the count-up");
+        RunEngine e = ready(v);
+        expect(e.step(arena(-1), 0, 90, 0, T), MOVE);
+        expect(e.step(arena(-1), 1700, 1, 76000, T + 89200), MOVE);
+        expect(e.step(arena(-1), 1700, 6, 76500, T + 89800), MOVE);
+        expect(e.step(arena(-1), 1760, 1, 77000, T + 94400), MOVE);
+        expect(e.step(arena(-1), 1769, 0, 77075, T + 95050), WAIT);
+        expect(e.step(arena(-1), 1769, 0, 77086, T + 95560), WAIT);
+        for (int i = 0; i < 5; i++) expect(e.step(clear, -1, T + 96000 + i * 400), WAIT);
+        RunTelemetry.Result result = e.takeResult();
+        check(
+                result != null
+                        && result.atZero
+                        && result.mode == v
+                        && result.score == 77086
+                        && e.takeResult() == null,
+                "Save the settled bonus run once in the new mode");
     }
 
     static void layouts() {
@@ -1018,6 +1325,10 @@ public final class RunEngineChecks {
         transitions();
         scoreReading();
         adaptiveRoutes();
+        pointsFirst();
+        recordedGrowth();
+        growthTracking();
+        hybrid020();
         layouts();
         System.out.println(
                 "Passed "

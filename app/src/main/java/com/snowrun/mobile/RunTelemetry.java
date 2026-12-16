@@ -24,9 +24,23 @@ final class RunTelemetry {
     private double pace, peakPace;
     private boolean done, slow, settled;
     private int samples;
+    private final boolean pacedFinish;
+    private long expectedEnd, overhead;
+    private long correctionAt;
+    private int correctionSeconds;
+
+    RunTelemetry() {
+        this(false);
+    }
+
+    RunTelemetry(boolean pacedFinish) {
+        this.pacedFinish = pacedFinish;
+    }
 
     void reset(long now) {
         start = lastVisible = now;
+        expectedEnd = correctionAt = -1;
+        overhead = 85;
         earliest = latest = 0;
         deadline = now + 100_000;
         clockAt = scoreAt = paceAt = zeroAt = -1;
@@ -41,12 +55,39 @@ final class RunTelemetry {
 
     void update(long now, int seconds, long points) {
         lastVisible = now;
+        if (expectedEnd >= 0) {
+            // Observe the actual delay from the end of our previous stroke
+            // to analysis. Ignore interruptions and screen transitions.
+            long lag = now - expectedEnd;
+            if (lag >= 15 && lag <= 220) overhead = (overhead + 2 * lag) / 3;
+            expectedEnd = -1;
+        }
         // A genuine time award raises the clock. Only changing, plausible
         // readings can renew the stale-HUD guard. A frozen display cannot.
+        if (seconds == clock) correctionAt = -1;
         if (seconds >= 0 && seconds <= 90 && seconds != clock) {
             long predicted = clockAt < 0 ? 90_000 - (now - start) : clock * 1000L - (now - clockAt);
             long delta = seconds * 1000L - predicted;
-            if (delta >= -2400 && delta <= 16_500 && (seconds != 0 || now - start >= 87_000)) {
+            // An OCR jump can look like extra time. Accept the longer clock
+            // immediately, but allow a pair of earlier, descending ticks to
+            // restore the countdown. One low or frozen sample cannot cancel a bonus.
+            boolean corrected = false;
+            if (pacedFinish && delta < -2400 && now - start + seconds * 1000L >= 87_600) {
+                long elapsed = now - correctionAt;
+                corrected =
+                        correctionAt >= 0
+                                && elapsed >= 250
+                                && elapsed <= 2600
+                                && seconds < correctionSeconds
+                                && Math.abs(1000L * (correctionSeconds - seconds) - elapsed)
+                                        <= 1050;
+                correctionAt = now;
+                correctionSeconds = seconds;
+            }
+            if ((corrected || delta >= -2400 && delta <= 16_500)
+                    && (seconds != 0 || now - start >= 87_000)) {
+                if (corrected) earliest = latest = 0;
+                correctionAt = -1;
                 if (clockAt >= 0 && seconds > clock && delta >= 2800) bonusAt = now;
                 clock = seconds;
                 clockAt = now;
@@ -63,7 +104,16 @@ final class RunTelemetry {
         if (seconds == clock && seconds >= 0 && seconds <= 10) {
             long hi = now + seconds * 1000L;
             long lo = hi - 1000;
-            if (hi < earliest || lo > latest || latest == 0) {
+            // The HUD can paint the next second a few frames late. Retain
+            // the prior boundary when the intervals only just miss. A real
+            // time award still rebuilds the entire interval.
+            if (pacedFinish && latest != 0 && lo > latest && lo - latest <= 125) {
+                earliest = lo;
+                latest = lo + 60;
+            } else if (pacedFinish && latest != 0 && hi < earliest && earliest - hi <= 125) {
+                earliest = hi - 60;
+                latest = hi;
+            } else if (hi < earliest || lo > latest || latest == 0) {
                 earliest = lo;
                 latest = hi;
             } else {
@@ -85,7 +135,8 @@ final class RunTelemetry {
                 settled =
                         points == lastScore
                                 || now - zeroAt >= 330 && seconds == 0
-                                || now - estimatedZero() >= 460 && seconds == 0;
+                                || now - estimatedZero() >= (pacedFinish ? 500 : 460)
+                                        && seconds == 0;
                 zeroScore = points;
             }
         }
@@ -169,12 +220,33 @@ final class RunTelemetry {
         // Retain most of the final 0:00 animation without missing the
         // departure of the score. The last clock transition bounds its age.
         long lag = now - estimatedZero();
+        if (pacedFinish) {
+            // Wait actions omit the 15 ms gesture callback gap. Aim for
+            // the settled digits while the departing HUD is still visible.
+            // Score stars often clear near the end of the animation.
+            // Moving points sometimes keep counting for more than half
+            // a second. Give them a longer interval than a stable score.
+            long target = zeroScore < 0 ? 575 : settled ? 530 : Math.max(lag + 520, 650);
+            return Math.max(275, Math.min(590, target - Math.max(0, lag) - overhead + 15));
+        }
         // Include the next capture and processing time in the scheduling budget.
         // Tighten the estimate when zero arrives earlier than predicted.
         return Math.max(300, Math.min(550, 574 - Math.max(0, lag)));
     }
 
     long strokeDuration(long now) {
+        if (pacedFinish) {
+            // Split the last walk into strokes that leave room for an early
+            // zero frame and another capture roughly half a second later.
+            long gap = estimatedZero() + 85 - now;
+            // If the last 0:01 frame arrived too late for two reads, aim
+            // directly at the settled digits instead of a half-counted score.
+            if (gap < 215) gap = Math.min(660, gap + 505);
+            long parts = Math.max(1, (gap + 689) / 690);
+            long ms = Math.max(290, Math.min(630, gap / parts - overhead));
+            expectedEnd = now + ms;
+            return ms;
+        }
         // Leave room for one early and one late reading of the final score.
         long until = estimatedZero() + 145 - now;
         if (until > 720) return 315;

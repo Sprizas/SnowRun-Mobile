@@ -1,11 +1,11 @@
-# Snow Run Mobile V0.19
+# Snow Run Mobile V0.20
 
 An experimental native Android controller for Snowball Run. The objective is to maximize points across consecutive runs. No point threshold stops the controller. Snowball size helps estimate pickup eligibility.
 
 ## On the phone
 
 1. Open Snow Run Mobile and review the Accessibility disclosure. Enable the service and the floating macro. Choose a mode before pressing START.
-2. Open Roblox in landscape. Stand near the Snow Run entrance and tap the floating START control. The selected mode appears on the button. Smart is the initial setting. An update keeps the saved selection. Choose **Hybrid 0.19** to try the new planner.
+2. Open Roblox in landscape. Stand near the Snow Run entrance and tap the floating START control. The selected mode appears on the button. Smart is the initial setting. An update keeps the saved selection. Choose **Hybrid 0.20** to try the new planner. Hybrid 0.19 remains available for comparison.
 3. STOP ends the session. A finite touch already in progress may finish. Turning the macro off hides the overlay and keeps Accessibility enabled. Leaving Roblox, locking the phone or losing permission stops the session. A new START is required.
 4. Return to the app to compare scores. **Show recent scores** displays the latest 20 results. Tap a row to enter a correction. Uninstalling or clearing app data removes local history.
 
@@ -14,9 +14,10 @@ An experimental native Android controller for Snowball Run. The objective is to 
 | Smart | V0.17 visual planner with updated terrain, timer and label handling | Chooses a reachable pickup and checks nearby pickups and follow-ups. This is the default comparison mode. |
 | Circle | Inward walk, gradual right turn, then repeated left camera movements while walking | The first turn should be about 90 degrees. Camera sensitivity and joystick settings affect the path. |
 | Hybrid 0.18 | Uses the same arc as Circle and steers toward clusters when the visual evidence is strong | Check whether detours sustain scoring or take the ball away from the useful ring. |
-| Hybrid 0.19 | Rechecks up to five pickups per route, adapts the orbit and monitors scoring | Check the first right turn and compare the number of long gaps in collection. |
+| Hybrid 0.19 | Rechecks up to five pickups per route, adapts the orbit and monitors scoring | Compare the number of long gaps in collection. |
+| Hybrid 0.20 | Compares points per second, favors productive pickup groups and diverts when scoring slows | Check the first 30 seconds, turns during large awards, and the saved score at 0:00. |
 
-Hybrid 0.19 has separate settings, initially **60% radius, 80% camera strength and reverse drag enabled**. These come from the supplied Xiaomi screenshots. Existing Hybrid history appears under Hybrid 0.18. Each mode has a separate average and best score.
+Hybrid 0.19 and Hybrid 0.20 each have separate settings, initially **60% radius, 80% camera strength and reverse drag enabled**. These come from the supplied Xiaomi screenshots. Old unversioned Hybrid results appear under Hybrid 0.18. Each mode shows its own median, average, lowest and best points.
 
 Circle and Hybrid 0.18 default to a 70% radius and 100% turn strength. Start with Circle to check turn direction. If the first turn goes left, enable **Reverse camera drag**. Lower strength for an overshoot or raise it for an undershoot. The radius slider adjusts the inward approach and the period of the subsequent turns. It is an estimate based on walking time. The app does not know the player's world coordinates.
 
@@ -28,14 +29,27 @@ At startup the app checks the edges for black bars. Depending on the screen shap
 
 JVM tests exercise rendered interface templates at 1280 × 720, 1920 × 1080, 2160 × 1080, 2340 × 1080, 2400 × 1080, 2520 × 1080, 2712 × 1220 and 3200 × 1440. Physical-device compatibility, battery use and scoring remain unverified.
 
-## How Hybrid 0.19 chooses a route
+## Testing Hybrid 0.20
+
+Start with the same radius, camera strength, camera direction, zoom and joystick settings in both Hybrid versions. Existing selections and saved results keep their original names. On an update, explicitly select **Hybrid 0.20**. Its statistics start separately.
+
+- **Scoring comes first.** Compare points earned over 2.2–4.2 seconds with recent points per second in the same run. A sustained scoring slowdown can prompt a diversion even while the ball grows. Good scoring can keep the controller on course when the size is unreadable. A missing score is unknown. A score threshold never ends a run.
+- **Pickup selection.** When a nearby visual type lines up with a change in scoring rate, give it a small preference or discount. Use separate score intervals, limit the adjustment to 24% in either direction and fade it over 14 seconds. Ignore visible bonus events when making that association. A pickup’s exact payout is unknown.
+- **Early collection.** While the ball is small, give extra weight to reachable objects with a margin for size error. Count up to three distinct pickups that a single pass can reach beside the main route. Exclude cells already counted farther along the route.
+- **Rapid growth.** A jump above 35 cm requires another plausible size reading. Check the change against actual time between images. A short gap under moving stars can preserve the pending reading. Briefly shorten a walking stroke to check again. If a star hides the label on a large ball, a fallback requires a full four-digit number, comma, unit and two matching contrast readings. A score increase alone cannot enlarge the estimated ball.
+- **Low-scoring movement.** A plateau or a confirmed point loss can prompt a forward diversion even while scenery is moving. Lead with the joystick and recheck the side target before turning the camera. Physical stalls and cliff avoidance take priority. Large pass-through objects do not block lanes.
+- **Active streaks.** Rapid scoring can suppress routine camera movements. Growth can support a heading when recent scoring data is sparse. Look for both outlined lines of the Giant Snowman award at the center and sides, exclude matching blue lettering from pickup proposals and use the award as supporting evidence when points or size are increasing. This detects a post-collection banner. The planner cannot identify the reward from an unseen item or guarantee a particular multiplier.
+- **Starts and finishes.** Check the entrance sooner after the first backward step with the same button and title requirements. An apparent bonus immediately extends the route. Two consistent descending timer readings can correct a false extension. In the last two seconds, time the walking strokes around the predicted clock change and account for recent processing delay. At zero, a second contrast pass helps with blue scores. Uncertain results stay estimates. The service retains the 360 ms minimum capture interval.
+
+For a phone comparison, alternate consecutive batches of 0.19 and 0.20. Include every attempt. Record final points, points at 30 and 60 seconds, extra time, failed restarts and any mismatch in the local history. Compare the median and low scores alongside the mean and best. A recorded replay can validate reading and command timing. Only new phone runs can measure how steering changes the resulting score.
+
+## Hybrid 0.19 route planning shared with 0.20
 
 - Each frame supplies up to 84 proposals. The planner evaluates chains of up to five distinct pickup cells. It discounts gaps, sharp reversals, risky terrain and repeated views of depleted lanes. It shortens the chain near the end and lengthens it again when the clock gains time.
 - The planner estimates object eligibility using apparent size, depth and snowball growth. The eligibility estimate continues to change above 1,000 cm. Oversized objects remain passable. A large object gets extra weight only when it appears to fit.
 - Recent point gains, growth and a visible combo banner favor a continuous path. A drop in points per second can prompt a forward diversion. Repeated stationary scenery can trigger a moving escape. A missing score alone does not count as a drop.
 - The orbit changes with density and growth. A steady path gets longer bounded strokes. Persistent side targets can add camera motion to the same gesture. Turn strength also uses observed scene changes on strokes without camera motion.
 - Visual cues for time and multiplier awards briefly favor similar nearby objects. This is a heuristic. The game clock determines remaining time. No exact combo value or guaranteed bonus item identity is inferred.
-- For a fair test, alternate batches of Hybrid 0.18 and Hybrid 0.19 with matching settings. Correct estimates from the visible final score, keep low runs, and compare the median, mean and lowest scores as well as the best. Replays can test decisions and score reading. Only actual runs can tell how the new steering affects points.
 
 ## Port and navigation
 
@@ -50,7 +64,7 @@ The supplied AutoHotkey script uses relative screen regions, a backward step, a 
 
 ## Score history and privacy
 
-Android SQLite stores completion time, elapsed time, mode, points and reading source in app-private storage. The summary includes all saved runs for each mode and counts how many have a usable result. Average and best include settled readings at 0:00 and manual corrections. Earlier or uncertain samples are estimates and are excluded. Missing readings stay unknown. A cancelled session can end before a result is available.
+Android SQLite stores completion time, elapsed time, mode, points and reading source in app-private storage. The summary includes all saved runs for each mode and counts how many have a usable result. Median, average, lowest and best include settled readings at 0:00 and manual corrections. Earlier or uncertain samples are estimates and are excluded. Missing readings stay unknown. A cancelled session can end before a result is available.
 
 The score and clock reader uses local templates in `app/src/main/assets/hud.txt`. The first 11 lines are normalized 8 by 10 digit and S patterns. The next 91 lines are binary 48 by 18 clock masks. These patterns came from the supplied V0.17 recording. The last 11 lines contain normalized digit and prefix templates derived from the V0.18 Smart and Circle videos for dark red score gradients. The fallback checks digit spacing, contrast and the full prefix. It rejects ambiguous readings and tries again on a later frame. Effects, display scaling and game UI changes can cause errors. Score digits can keep changing after the clock reaches zero. Check the history against the visible HUD during initial testing.
 
@@ -67,7 +81,7 @@ bash checks/run.sh
 gradle --no-daemon assembleDebug testDebugUnitTest lintDebug
 ```
 
-The JVM checks use the production Java decision engine, production HUD reader, synthetic playfields, interface templates and small local HUD fixtures. They run outside the Android app. The six-digit fixture combines observed glyphs to test parsing beyond 200,000. It is not a recorded game score. Gradle has no separate Android unit test source set with test cases. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+The JVM checks use the production Java decision engine, production HUD reader, synthetic playfields, interface templates and small local HUD fixtures. They run outside the Android app. The synthetic six-digit fixture combines observed glyphs. A separate recorded frame verifies the 323,550 finish. The 0.20 checks also use cropped award banners, timed growth traces and simulated timer shifts. The fixtures are outside the APK. Gradle has no separate Android unit test source set with test cases. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
 A debug APK can update a previous installation only when both packages use the same signing key. GitHub-hosted runners may generate a different debug key. Preserve the existing key when updating an installation with local data.
 

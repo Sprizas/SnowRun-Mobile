@@ -25,3 +25,22 @@ The V0.18 Smart, Circle and Hybrid recordings use the same score strip coordinat
 | scoreoccluded.png | Smart | 8183 | Reject a star covering the score |
 
 The time, bonus and combo fixtures contain the center of the normalized 678 × 305 scene from x 190 through 487 and y 56 through 123. They test visible banner cues. The label templates and thresholds were developed using these recordings. The checks are regression tests on known imagery. They do not measure accuracy on independent footage.
+
+## V0.20 checks
+
+The four-run Hybrid 0.19 video supplied these small image regions. Frame numbers are zero-based. The final score strips use the same coordinates as the earlier recordings. The snowman crops are 188 × 77 pixels from the resized 678 × 305 active image.
+
+| File | Frame | Location or visible score |
+| --- | ---: | --- |
+| final77086.png | 2546 | 77,086 |
+| final323550.png | 5504 | 323,550 |
+| final19714.png | 11238 | 19,714 |
+| snowmanCenter.png | 4831 | x 245, y 36 |
+| snowmanRight.png | 4766 | x 426, y 133 |
+| snowmanLeft.png | 4904 | x 63, y 133 |
+| bonusRight.png | 1657 | x 426, y 133. Single-line bonus |
+| comboCenter.png | 10445 | x 245, y 36. Single-line combo |
+
+The 195 × 26 size fixtures use the recorded label region. Frame 4734 (coveredLabel) shows 1,381 cm with a star over the prefix. Frame 4698 (coveredDigits) obscures the number and must be rejected.
+
+The recorded growth test uses the same run 2 label samples and original timestamps as the 0.19 replays with 55 and 25 ms overhead. It starts at the last accepted size before the rapid growth interval and withholds the score channel to exercise size confirmation during visual effects.

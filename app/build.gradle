@@ -2,6 +2,6 @@ plugins { id 'com.android.application' }
 android {
     namespace 'com.snowrun.mobile'
     compileSdk 35
-    defaultConfig { applicationId 'com.snowrun.mobile'; minSdk 30; targetSdk 35; versionCode 19; versionName '0.19' }
+    defaultConfig { applicationId 'com.snowrun.mobile'; minSdk 30; targetSdk 35; versionCode 20; versionName '0.20' }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }

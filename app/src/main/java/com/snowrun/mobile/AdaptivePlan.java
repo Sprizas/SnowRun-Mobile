@@ -23,9 +23,20 @@ final class AdaptivePlan {
     private double motionScale;
     private final RewardCues cues = new RewardCues();
 
+    private final HybridProgress progress;
+    private long protectedUntil;
+    private boolean protect;
+    private final double[] preference = new double[4];
+    private final long[] learnedAt = new long[4];
+
+    AdaptivePlan(HybridProgress progress) {
+        this.progress = progress;
+    }
+
     void reset() {
         Arrays.fill(until, 0);
         Arrays.fill(favoredUntil, 0);
+        Arrays.fill(preference, 0);
         index = 0;
         comboUntil = redirectUntil = 0;
         lastBanner = lastRedirect = -5000;
@@ -34,6 +45,9 @@ final class AdaptivePlan {
     }
 
     void forgetMotion() {
+        if (progress != null) progress.reset();
+        protect = false;
+        protectedUntil = 0;
         pendingType = PLAIN;
         comboUntil = 0;
         previousLane = -1;
@@ -50,7 +64,8 @@ final class AdaptivePlan {
             boolean growing,
             boolean sparse,
             double motion,
-            boolean cameraMoved) {
+            boolean cameraMoved,
+            int snowman) {
         int cue = cues.read(pixels);
         if ((cue & RewardCues.COMBO) != 0 || telemetry.chain(now)) comboUntil = now + 1450;
         boolean bonus = telemetry.bonus(now);
@@ -68,14 +83,46 @@ final class AdaptivePlan {
         boolean lag = telemetry.weakPace(now);
         boolean earning = telemetry.earning(now) && !lag;
         chain = !lag && (earning || growing || now < comboUntil);
-        if ((lag || sparse) && !chain && !bonus) {
+        boolean weak = progress != null && progress.weak(now);
+        if (progress != null) {
+            // Animated awards can obscure both readouts for several frames.
+            // Hold the heading briefly only with independent progress evidence.
+            boolean award = snowman != 0 || (cue & RewardCues.MULTIPLIER) != 0;
+            boolean scoring = progress.earning(now);
+            if (scoring && progress.feedback > 0
+                    || award && (scoring || telemetry.chain(now))
+                    || progress.burst(now) && !lag && !weak) protectedUntil = now + 1150;
+            if (weak || lag && !scoring) protectedUntil = 0;
+            protect = now < protectedUntil;
+            if (scoring || protect || bonus) chain = true;
+            else if (weak) chain = false;
+
+            // Credit a nearby visual class only weakly. Ignore award windows
+            // where the increase may come from a multiplier or time bonus.
+            if (progress.feedback != 0
+                    && pendingType != PLAIN
+                    && now - seenAt <= 1400
+                    && !award
+                    && !bonus
+                    && now - lastBanner > 2500) {
+                double old = preference(pendingType, now);
+                preference[pendingType] =
+                        Math.max(-.24, Math.min(.24, old + .12 * progress.feedback));
+                learnedAt[pendingType] = now;
+            }
+        }
+        if ((lag || sparse || weak) && !chain && !bonus) {
             if (poorSince < 0) poorSince = now;
         } else poorSince = -1;
-        poor = poorSince >= 0 && (now - poorSince >= 650 || telemetry.slow(now));
+        poor = poorSince >= 0 && (weak || now - poorSince >= 650 || telemetry.slow(now));
         if (chain) redirectUntil = 0;
         // Don't confuse a fast camera drag with forward progress.
         if (motion >= 0 && !cameraMoved)
             motionScale = .68 * motionScale + .32 * Math.min(1.2, Math.max(.78, motion / 23));
+    }
+
+    private double preference(int type, long now) {
+        return preference[type] * Math.max(0, 1 - (now - learnedAt[type]) / 14000.0);
     }
 
     private static boolean similar(int[] a, int[] b) {
@@ -144,9 +191,16 @@ final class AdaptivePlan {
             if (blocked[l] > now || s.risk[l] >= MAX_LANE_RISK) gain = 0;
             if (a.type != PLAIN)
                 gain *= now < favoredUntil[a.type] ? 1.45 : a.type == GIFT ? 1.13 : 1.04;
+            if (progress != null && a.type != PLAIN) gain *= 1 + preference(a.type, now);
             if (a.relativeSize > .92) gain *= .72;
             else if (a.relativeSize > .27 && s.growth > .62)
                 gain *= 1 + Math.min(.52, (s.growth - .62) * 1.25) * a.relativeSize;
+            if (progress != null && s.growth < .50) {
+                // Bias a small ball toward objects with clearance. Large objects stay passable.
+                double fit = Math.min(1, (.50 - s.growth) * 3);
+                if (a.relativeSize > .78) gain *= 1 - .48 * fit;
+                else if (a.base >= 110 && a.relativeSize < .56) gain *= 1 + .26 * fit;
+            }
             if (chain && a.base >= 123) gain *= 1.24;
             reward[i] = future[0][i] = gain;
             cells[0][i] = a.cell;
@@ -192,6 +246,12 @@ final class AdaptivePlan {
                 cost += s.risk[l];
             double value = future[steps - 1][i] * (.54 + .46 * near) / (1 + cost);
             if (steps <= 2) value *= near / (1 + .85 * Math.abs(steer));
+            if (progress != null) {
+                if (steps > 1 && (poor || s.growth < .55 || !chain))
+                    value *= cluster(s, a, cells[steps - 1][i]);
+                if (protect && Math.abs(steer - heading) > .52) value *= .55;
+                if (poor && a.base >= 125) value *= 1.28;
+            }
             if (poor && a.lane == previousLane) value *= .53;
             if (value > t.score) {
                 t.direction = steer;
@@ -203,6 +263,23 @@ final class AdaptivePlan {
         return t.score > 0 ? t : null;
     }
 
+    // The depth search skips side-by-side pickups. Reward up to three
+    // distinct, reachable neighbors that fit in the same forward sweep.
+    private double cluster(Scene s, Candidate first, long used) {
+        int count = 0;
+        for (int j = 0; j < s.n && count < 3; j++) {
+            Candidate b = s.items[j];
+            if (reward[j] < 1
+                    || (used & b.cell) != 0
+                    || b.relativeSize > .80
+                    || Math.abs(b.base - first.base) > 16
+                    || Math.abs(b.x - first.x) > 42 + 32 * s.growth) continue;
+            used |= b.cell;
+            count++;
+        }
+        return 1 + .29 * count;
+    }
+
     CirclePlan.Leg next(
             CirclePlan circle,
             Scene s,
@@ -211,10 +288,17 @@ final class AdaptivePlan {
             long now,
             long elapsed,
             long limit) {
-        if (poor && now - lastRedirect >= 2650) {
+        boolean precise = progress != null;
+        if (precise && elapsed >= 85400) redirectUntil = 0;
+        if (poor && (!precise || elapsed < 85400) && now - lastRedirect >= 2650) {
             lastRedirect = now;
             redirectUntil = now + 1150;
             redirect = t != null && Math.abs(t.direction) > .21 ? t.direction : .59f * openSide;
+            if (precise) {
+                // Keep moving toward a real nearby alternative, including a central one.
+                if (t != null && t.lane != previousLane) redirect = t.direction;
+                redirect = Math.max(-.62f, Math.min(.62f, redirect));
+            }
         }
         boolean change = now < redirectUntil;
         float aim = change ? redirect : t == null ? 0 : t.direction;
@@ -231,6 +315,8 @@ final class AdaptivePlan {
                 elapsed >= 85400,
                 limit,
                 density,
-                motionScale);
+                motionScale,
+                precise,
+                protect);
     }
 }

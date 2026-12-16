@@ -126,9 +126,19 @@ final class GameHud {
     // Outline contrast varies by score color. Work from connected light interiors
     // instead of splitting at blank columns, which vanish on light snow.
     long score(int[] pixels) {
+        return score(pixels, false);
+    }
+
+    long score(int[] pixels, boolean atZero) {
         if (pixels.length != W * H) return -1;
         long value = scoreAt(pixels, 0);
         if (value >= 0) return value;
+        // Blue gradients can merge with the outline in luminance. At the end
+        // only, retry with blue-green contrast and require two agreeing parses.
+        if (atZero) {
+            value = scoreAt(pixels, 0, true);
+            if (value >= 0) return value;
+        }
         // The last score can still be visible as the entire HUD slides up.
         // Shift the crop only if the corresponding clock also reads 0:00.
         for (int rise = 4; rise <= 12; rise++)
@@ -137,10 +147,17 @@ final class GameHud {
     }
 
     private long scoreAt(int[] pixels, int rise) {
+        return scoreAt(pixels, rise, false);
+    }
+
+    private long scoreAt(int[] pixels, int rise, boolean blue) {
         for (int y = 0; y < SH; y++)
             for (int x = 0; x < SW; x++) {
                 int c = pixels[Math.max(0, y + 6 - rise) * W + x];
-                gray[y * SW + x] = (((c >> 16) & 255) + 2 * ((c >> 8) & 255) + (c & 255)) >> 2;
+                gray[y * SW + x] =
+                        blue
+                                ? (((c >> 8) & 255) + (c & 255)) >> 1
+                                : (((c >> 16) & 255) + 2 * ((c >> 8) & 255) + (c & 255)) >> 2;
             }
         long found = -1;
         int votes = 0;
@@ -152,6 +169,7 @@ final class GameHud {
             found = value;
             if (++votes == 2) return value;
         }
+        if (blue) return -1;
         return found >= 0 ? found : color.read(pixels, rise, patterns.font);
     }
 
