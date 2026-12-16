@@ -17,7 +17,7 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run V0.18. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run V0.19. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
     private static final float JOY_X = .214f, JOY_Y = .72f, JOY_RADIUS = .072f;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -87,7 +87,7 @@ public class MacroService extends AccessibilityService {
                                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                         PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.TOP | Gravity.RIGHT;
-        p.y = 110;
+        p.y = Math.round(getResources().getDisplayMetrics().heightPixels * .09f);
         button.setOnClickListener(
                 v -> {
                     if (active) stop("Stopped");
@@ -116,7 +116,7 @@ public class MacroService extends AccessibilityService {
     private final ExecutorService vision = Executors.newSingleThreadExecutor();
     private final CallbackWatch callbacks = new CallbackWatch();
     private final Runnable alarm = this::callbackExpired;
-    private int generation, errors, realW, realH;
+    private int generation, errors;
     private long nextCapture;
     private Template start, menu, running, lobby;
     private GameHud.Patterns patterns;
@@ -127,7 +127,10 @@ public class MacroService extends AccessibilityService {
     }
 
     private String startLabel() {
-        return "START 0.18 • " + selected().label;
+        Mode mode = selected();
+        return mode == Mode.ADAPTIVE || mode == Mode.HYBRID
+                ? "START • " + mode.label
+                : "START 0.19 • " + mode.label;
     }
 
     private Frames frames;
@@ -205,6 +208,7 @@ public class MacroService extends AccessibilityService {
         generation++;
         busy = false;
         errors = 0;
+        Mode mode = selected();
         frames =
                 new Frames(
                         new RunEngine(
@@ -213,11 +217,11 @@ public class MacroService extends AccessibilityService {
                                 running,
                                 lobby,
                                 SystemClock.elapsedRealtime(),
-                                selected(),
-                                prefs.getInt(RADIUS_KEY, CirclePlan.DEFAULT_RADIUS),
-                                prefs.getInt(GAIN_KEY, CirclePlan.DEFAULT_GAIN)),
+                                mode,
+                                prefs.getInt(mode.key(RADIUS_KEY), mode.radius()),
+                                prefs.getInt(mode.key(GAIN_KEY), mode.gain())),
                         patterns,
-                        prefs.getBoolean(REVERSE_KEY, false));
+                        prefs.getBoolean(mode.key(REVERSE_KEY), mode == Mode.ADAPTIVE));
         showState(State.APPROACH);
         schedule(450);
     }
@@ -315,15 +319,13 @@ public class MacroService extends AccessibilityService {
                                         || ticket != generation
                                         || !permitted()) return;
                                 int w = buf.getWidth(), height = buf.getHeight();
-                                if (w <= height
-                                        || Math.abs((double) w / height - 2712.0 / 1220) > .17) {
+                                if (!GameLayout.landscape(w, height)) {
                                     stop("Landscape/layout");
                                     return;
                                 }
                                 Frames session = frames;
                                 ColorSpace space = s.getColorSpace();
-                                vision.execute(
-                                        () -> analyzeFrame(session, buf, space, w, height, ticket));
+                                vision.execute(() -> analyzeFrame(session, buf, space, ticket));
                                 submitted = true;
                             } catch (RuntimeException e) {
                                 captureFailed(ticket, "Capture error");
@@ -344,8 +346,7 @@ public class MacroService extends AccessibilityService {
 
     // A previous session may finish after STOP. Its private buffers and engine
     // are never used by a new session. No screenshots are stored on disk.
-    private void analyzeFrame(
-            Frames session, HardwareBuffer buf, ColorSpace space, int w, int height, int ticket) {
+    private void analyzeFrame(Frames session, HardwareBuffer buf, ColorSpace space, int ticket) {
         Bitmap hw = null, software = null;
         try {
             hw = Bitmap.wrapHardwareBuffer(buf, space);
@@ -357,8 +358,6 @@ public class MacroService extends AccessibilityService {
             h.post(
                     () -> {
                         if (!active || ticket != generation || !permitted()) return;
-                        realW = w;
-                        realH = height;
                         busy = false;
                         errors = 0;
                         showState(state);
@@ -405,13 +404,21 @@ public class MacroService extends AccessibilityService {
         final SizeReader reader = new SizeReader();
         final boolean reverse;
         final GameHud labels;
-        final int[] strip = new int[GameHud.W * GameHud.H];
+        final int[] strip = new int[GameHud.W * GameHud.H],
+                alternate = new int[GameHud.W * GameHud.H];
         final Bitmap crop = Bitmap.createBitmap(GameHud.W, GameHud.H, Bitmap.Config.ARGB_8888);
         final Canvas cropCanvas = new Canvas(crop);
         final Rect sourceRect = new Rect(), hudRect = new Rect(0, 0, GameHud.W, GameHud.H);
         final Bitmap scaled = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
         final Canvas canvas = new Canvas(scaled);
-        final Rect dst = new Rect(0, 0, WIDTH, HEIGHT);
+        final RectF dst = new RectF();
+        final Rect sizeRect = new Rect(0, 0, OCR_W, OCR_H);
+        final Bitmap sizeBitmap = Bitmap.createBitmap(OCR_W, OCR_H, Bitmap.Config.ARGB_8888);
+        final Canvas sizeCanvas = new Canvas(sizeBitmap);
+        GameLayout screen, ui;
+        GameLayout[] layouts;
+        int width, height, misses;
+        boolean locked;
         final Paint filter = new Paint(Paint.FILTER_BITMAP_FLAG);
         int next;
 
@@ -421,60 +428,119 @@ public class MacroService extends AccessibilityService {
             this.engine = engine;
         }
 
-        Action analyze(Bitmap software) {
-            canvas.drawBitmap(software, null, dst, filter);
-            int[] p = pixels[next];
-            next ^= 1;
+        private void render(Bitmap source, GameLayout layout, int[] p) {
+            // Mask the bars and the out-of-view portion of a height-scaled HUD.
+            float sx = WIDTH / layout.w, sy = HEIGHT / layout.h;
+            dst.set(
+                    (screen.x - layout.x) * sx, (screen.y - layout.y) * sy,
+                    (screen.x + screen.w - layout.x) * sx, (screen.y + screen.h - layout.y) * sy);
+            sourceRect.set(
+                    (int) screen.x,
+                    (int) screen.y,
+                    (int) (screen.x + screen.w),
+                    (int) (screen.y + screen.h));
+            if (screen != layout) canvas.drawColor(Color.WHITE);
+            canvas.drawBitmap(source, sourceRect, dst, filter);
             scaled.getPixels(p, 0, WIDTH, 0, 0, WIDTH, HEIGHT);
-            int size = -1, seconds = -1;
-            long score = -1;
-            if (engine.needsHud()) {
-                float sx = software.getWidth() / 1280f, sy = software.getHeight() / 576f;
-                sourceRect.set(
-                        Math.round(GameHud.X * sx),
-                        Math.round(GameHud.Y * sy),
-                        Math.round((GameHud.X + GameHud.W) * sx),
-                        Math.round((GameHud.Y + GameHud.H) * sy));
-                cropCanvas.drawBitmap(software, sourceRect, hudRect, filter);
-                crop.getPixels(strip, 0, GameHud.W, 0, 0, GameHud.W, GameHud.H);
-                seconds = labels.seconds(strip);
-                if (engine.state == State.RUN || engine.state == State.COUNTDOWN || seconds >= 0) {
-                    size = readSize(software);
-                    score = labels.score(strip);
-                }
-            }
-            return engine.step(p, size, seconds, score, SystemClock.elapsedRealtime());
         }
 
-        private int readSize(Bitmap source) {
-            // Crop only the visible Size: ... cm label. Reject unsupported layout changes.
-            int x = Math.round(source.getWidth() * 1260f / 2712),
-                    y = Math.round(source.getHeight() * 296f / 1220);
-            int right = Math.round(source.getWidth() * 1455f / 2712),
-                    bottom = Math.round(source.getHeight() * 322f / 1220);
-            if (x < 0
-                    || y < 0
-                    || right > source.getWidth()
-                    || bottom > source.getHeight()
-                    || right <= x
-                    || bottom <= y) return -1;
-            if (right - x == OCR_W && bottom - y == OCR_H) {
-                source.getPixels(hud, 0, OCR_W, x, y, OCR_W, OCR_H);
-                return reader.read(hud);
+        private void calibrate(Bitmap source, int[] p) {
+            int w = source.getWidth(), h = source.getHeight();
+            if (width != w || height != h || misses >= 3) {
+                width = w;
+                height = h;
+                screen = GameLayout.viewport(w, h, source::getPixel);
+                layouts = screen.variants();
+                ui = screen;
+                locked = false;
+                misses = 0;
+                engine.invalidateLayout();
             }
-            Bitmap crop = null, normalized = null;
-            try {
-                crop = Bitmap.createBitmap(source, x, y, right - x, bottom - y);
-                normalized = Bitmap.createScaledBitmap(crop, OCR_W, OCR_H, true);
-                normalized.getPixels(hud, 0, OCR_W, 0, 0, OCR_W, OCR_H);
-                return reader.read(hud);
-            } catch (RuntimeException e) {
-                return -1;
-            } finally {
-                if (normalized != null && normalized != crop && normalized != source)
-                    normalized.recycle();
-                if (crop != null && crop != source) crop.recycle();
+            if (locked || layouts.length == 1) {
+                render(source, ui, p);
+                return;
             }
+            GameLayout choice =
+                    GameLayout.select(
+                            layouts,
+                            candidate -> {
+                                render(source, candidate, p);
+                                return engine.layoutScore(p);
+                            });
+            if (choice != null) {
+                ui = choice;
+                locked = true;
+            }
+            if (layouts[layouts.length - 1] != ui) render(source, ui, p);
+        }
+
+        private boolean region(GameLayout layout, float l, float t, float r, float b) {
+            sourceRect.set(
+                    Math.round(layout.px(l)),
+                    Math.round(layout.py(t)),
+                    Math.round(layout.px(r)),
+                    Math.round(layout.py(b)));
+            return !sourceRect.isEmpty()
+                    && screen.contains(sourceRect.left, sourceRect.top)
+                    && screen.contains(sourceRect.right - 1, sourceRect.bottom - 1);
+        }
+
+        private boolean readStrip(Bitmap source, GameLayout layout, int[] out) {
+            if (!region(
+                    layout,
+                    GameHud.X / 1280f,
+                    GameHud.Y / 576f,
+                    (GameHud.X + GameHud.W) / 1280f,
+                    (GameHud.Y + GameHud.H) / 576f)) return false;
+            cropCanvas.drawBitmap(source, sourceRect, hudRect, filter);
+            crop.getPixels(out, 0, GameHud.W, 0, 0, GameHud.W, GameHud.H);
+            return true;
+        }
+
+        Action analyze(Bitmap software) {
+            int[] p = pixels[next];
+            next ^= 1;
+            calibrate(software, p);
+            int size = -1, seconds = -1;
+            long score = -1;
+            if (engine.needsHud() && readStrip(software, ui, strip)) {
+                int[] input = strip;
+                GameLayout layout = ui;
+                seconds = labels.seconds(strip);
+                if (seconds < 0 && (engine.state == State.RUN || engine.state == State.COUNTDOWN)) {
+                    // A device can shift the whole HUD to clear a cutout. Only accept
+                    // a shifted crop when the clock positively identifies that alignment.
+                    GameLayout shifted = engine.hudLayout(ui, p);
+                    if (shifted != ui && readStrip(software, shifted, alternate)) {
+                        int time = labels.seconds(alternate);
+                        if (time >= 0) {
+                            seconds = time;
+                            layout = shifted;
+                            input = alternate;
+                        }
+                    }
+                }
+                if (engine.state == State.RUN || engine.state == State.COUNTDOWN || seconds >= 0) {
+                    if (region(layout, 1260f / 2712, 296f / 1220, 1455f / 2712, 322f / 1220)) {
+                        sizeCanvas.drawBitmap(software, sourceRect, sizeRect, filter);
+                        sizeBitmap.getPixels(hud, 0, OCR_W, 0, 0, OCR_W, OCR_H);
+                        size = reader.read(hud);
+                    }
+                    score = labels.score(input);
+                }
+            }
+            State before = engine.state;
+            Action a = engine.step(p, size, seconds, score, SystemClock.elapsedRealtime());
+            // The centered entrance panel and top-anchored arena can use different
+            // scales. Probe each once on transition, then keep the chosen geometry.
+            if (before != engine.state
+                    && (engine.state == State.ENTER
+                            || engine.state == State.COUNTDOWN
+                            || engine.state == State.REWARDS
+                            || engine.state == State.APPROACH)) locked = false;
+            if (engine.needsCalibration(a)) misses++;
+            else misses = 0;
+            return a;
         }
     }
 
@@ -482,14 +548,19 @@ public class MacroService extends AccessibilityService {
         // Keep both swipe endpoints on-screen and away from edge navigation.
         float end = Math.max(.36f, Math.min(.94f, .66f + direction * fraction));
         Path p = new Path();
-        p.moveTo(realW * .66f, realH * .59f);
-        p.lineTo(realW * end, realH * .59f);
+        p.moveTo(frames.screen.px(.66f), frames.screen.py(.59f));
+        p.lineTo(frames.screen.px(end), frames.screen.py(.59f));
         dispatch(p, ms);
     }
 
     private void tap(float x, float y) {
         Path p = new Path();
-        p.moveTo(x * realW, y * realH);
+        float tx = frames.ui.px(x), ty = frames.ui.py(y);
+        if (!frames.screen.contains(tx, ty)) {
+            stop("Check game layout");
+            return;
+        }
+        p.moveTo(tx, ty);
         dispatch(p, 90);
     }
 
@@ -500,9 +571,9 @@ public class MacroService extends AccessibilityService {
             dx /= len;
             dy /= len;
         }
-        float x = JOY_X * realW,
-                y = JOY_Y * realH,
-                r = JOY_RADIUS * realH,
+        float x = frames.screen.px(JOY_X),
+                y = frames.screen.py(JOY_Y),
+                r = JOY_RADIUS * frames.screen.h,
                 ex = x + dx * r,
                 ey = y + dy * r;
         p.moveTo(x, y);
@@ -530,8 +601,8 @@ public class MacroService extends AccessibilityService {
             // fingers together and release the camera before the joystick.
             float drag = frames.reverse ? yaw : -yaw;
             Path camera = new Path();
-            camera.moveTo(realW * .66f, realH * .59f);
-            camera.lineTo(realW * cameraEnd(drag), realH * .59f);
+            camera.moveTo(frames.screen.px(.66f), frames.screen.py(.59f));
+            camera.lineTo(frames.screen.px(cameraEnd(drag)), frames.screen.py(.59f));
             long start = 45;
             long length = Math.min(ms - start - 15, Math.abs(yaw) > .12 ? ms - 90 : 250);
             if (length > 0)
@@ -648,13 +719,13 @@ final class RunEngine {
     static final int WIDTH = 678, HEIGHT = 305;
     private static final double CONF = .83;
     // Gameplay tuning: risk-aware lanes, progress watchdog and longer movement bursts.
-    private static final int LANES = 7, GRID_W = WIDTH / 2, GRID_H = 96;
+    static final int LANES = 7, GRID_W = WIDTH / 2, GRID_H = 96;
     private static final long TARGET_BLOCK_MS = 5500;
     private static final long MOVE_MS = 1100, RETREAT_MS = 420, TURN_MS = 300;
     private static final long EARLY_STALL_MS = 3000;
     private static final long MID_STALL_MS = 3200;
     private static final double TURN_ROUTE_GAIN = 1.65;
-    private static final double LOW_MOTION_THRESHOLD = 2.2, MAX_LANE_RISK = .76;
+    static final double LOW_MOTION_THRESHOLD = 2.2, MAX_LANE_RISK = .76;
     private final long[] blockedUntil = new long[LANES];
     private final byte[] mask = new byte[GRID_W * GRID_H];
     private final int[] queue = new int[GRID_W * GRID_H];
@@ -667,7 +738,21 @@ final class RunEngine {
     enum Mode {
         SMART("Smart"),
         CIRCLE("Circle"),
-        HYBRID("Hybrid");
+        HYBRID("Hybrid 0.18"),
+        ADAPTIVE("Hybrid 0.19");
+
+        String key(String key) {
+            return this == ADAPTIVE ? "adaptive_" + key : key;
+        }
+
+        int radius() {
+            return this == ADAPTIVE ? 60 : CirclePlan.DEFAULT_RADIUS;
+        }
+
+        int gain() {
+            return this == ADAPTIVE ? 80 : CirclePlan.DEFAULT_GAIN;
+        }
+
         final String label;
 
         Mode(String label) {
@@ -744,6 +829,8 @@ final class RunEngine {
     private boolean approached;
     final Mode mode;
     private final CirclePlan circle;
+    private final AdaptivePlan adaptive;
+    private boolean cameraMoved;
     private final RunTelemetry telemetry = new RunTelemetry();
     private RunTelemetry.Result completed;
     private long lastTap;
@@ -790,6 +877,7 @@ final class RunEngine {
             int gain) {
         this.mode = mode;
         circle = new CirclePlan(radius, gain);
+        adaptive = mode == Mode.ADAPTIVE ? new AdaptivePlan() : null;
         this.start = start;
         this.menu = menu;
         this.running = running;
@@ -899,6 +987,8 @@ final class RunEngine {
                 change(State.RUN, now);
                 telemetry.reset(now);
                 circle.reset();
+                if (adaptive != null) adaptive.reset();
+                cameraMoved = false;
                 correctedAt = now - 5000;
                 deflections = 0;
                 rewardsSeen = returned = false;
@@ -908,10 +998,12 @@ final class RunEngine {
             case RUN:
                 if (!inRun) {
                     // The button slides out before the score. Read the final
-                    // strip on that first missing frame, with no gesture.
-                    if (missing == 0 && seconds == 0) telemetry.update(now, seconds, points);
+                    // strip on the first two missing frames, with no gesture.
+                    if (missing <= 1 && (seconds == 0 || seconds < 0 && telemetry.atZero()))
+                        telemetry.update(now, seconds, points);
                     if (missing == 1 && telemetry.atZero()) completeRun();
                     previous = null;
+                    if (adaptive != null) adaptive.forgetMotion();
                     sparseSince = -1;
                     moved = false;
                     stuck = 0;
@@ -1056,6 +1148,48 @@ final class RunEngine {
         return best;
     }
 
+    private static final int RUN_X = 409, RUN_Y = 71;
+
+    GameLayout hudLayout(GameLayout ui, int[] px) {
+        int dx = runX - RUN_X, dy = runY - RUN_Y;
+        if ((dx == 0 && dy == 0)
+                || Math.abs(dx) > 12
+                || Math.abs(dy) > 12
+                || running.score(px, runX, runY) < CONF) return ui;
+        return new GameLayout(ui.x + ui.w * dx / WIDTH, ui.y + ui.h * dy / HEIGHT, ui.w, ui.h);
+    }
+
+    // Calibration never authorizes a tap. startTap still requires both title and button.
+    double layoutScore(int[] px) {
+        Match run = match(px, running, .55, .18, .72, .32);
+        double arena = run.score;
+        if (arena > .76 || state == State.RUN || state == State.COUNTDOWN) {
+            // The same button can correlate under two slightly different scales.
+            // Break near ties using the button position relative to the reference HUD.
+            // Keep the normal search bounds for devices with their own UI offsets.
+            double displacement = Math.abs(run.x - RUN_X) + Math.abs(run.y - RUN_Y);
+            return arena - Math.min(.095, displacement * .016);
+        }
+        double button = match(px, start, .39, .62, .62, .85).score;
+        if (button > .65)
+            return Math.max(arena, Math.min(button, match(px, menu, .32, .17, .69, .34).score));
+        return Math.max(arena, match(px, lobby, .49, .76, .66, .99).score);
+    }
+
+    boolean needsCalibration(Action a) {
+        return state == State.APPROACH && a.kind == Kind.WAIT
+                || (state == State.RUN && missing > 0)
+                || (state == State.COUNTDOWN && a.kind == Kind.WAIT && a.ms < COUNTDOWN)
+                || state == State.ENTER && a.kind == Kind.WAIT;
+    }
+
+    void invalidateLayout() {
+        runX = -1;
+        previous = null;
+        stuck = 0;
+        if (adaptive != null) adaptive.forgetMotion();
+    }
+
     private boolean arenaVisible(int[] px) {
         // Recheck the cached position against fresh pixels every time.
         if (runX >= 0 && running.score(px, runX, runY) >= CONF) return true;
@@ -1147,22 +1281,23 @@ final class RunEngine {
 
     // Keep a bounded set of candidates per lane, so a noisy patch on one
     // side cannot evict all the alternatives on the other side.
-    private static final int PER_LANE = 12;
+    static final int PER_LANE = 12;
 
-    private static final class Candidate {
-        int x, base, lane;
+    static final class Candidate {
+        int x, base, lane, type;
+        double relativeSize;
         long cell;
         float direction;
         double value;
     }
 
-    private static final class Target {
+    static final class Target {
         int lane, base;
         float direction;
         double score;
     }
 
-    private static final class Scene {
+    static final class Scene {
         final double[] risk = new double[LANES], loot = new double[LANES];
         final int[] count = new int[LANES], farCount = new int[LANES];
         final Candidate[] items = new Candidate[LANES * PER_LANE];
@@ -1184,7 +1319,7 @@ final class RunEngine {
             ahead = best.score = 0;
         }
 
-        void offer(int x, int base, double value) {
+        void offer(int x, int base, double value, int type, double relativeSize) {
             float d = directionFor(x);
             int lane = laneFor(d);
             if (risk[lane] >= MAX_LANE_RISK || value < .65) return;
@@ -1203,6 +1338,8 @@ final class RunEngine {
                 item = items[n++];
                 count[lane]++;
             }
+            item.type = type;
+            item.relativeSize = relativeSize;
             item.x = x;
             item.base = base;
             // A 12 by 5 grid in the analysis image. Adjacent fragments of
@@ -1218,7 +1355,7 @@ final class RunEngine {
 
     private final Scene sceneBuffer = new Scene();
 
-    private static int laneFor(float d) {
+    static int laneFor(float d) {
         return Math.max(0, Math.min(LANES - 1, Math.round((d + 1) * (LANES - 1) / 2f)));
     }
 
@@ -1230,15 +1367,15 @@ final class RunEngine {
         return Math.max(-1f, Math.min(1f, (x - WIDTH / 2f) / (WIDTH * .37f)));
     }
 
-    private static int r(int c) {
+    static int r(int c) {
         return (c >> 16) & 255;
     }
 
-    private static int g(int c) {
+    static int g(int c) {
         return (c >> 8) & 255;
     }
 
-    private static int b(int c) {
+    static int b(int c) {
         return c & 255;
     }
 
@@ -1854,6 +1991,11 @@ final class RunEngine {
     private Scene analyze(int[] p, long elapsed, long now) {
         Scene s = sceneBuffer;
         double growth = growthStage(elapsed, now);
+        // Continue widening eligibility above 1000 cm. Never enlarge the self mask
+        // on the basis of unconfirmed OCR, or mark excluded items as terrain.
+        double capacity = growth;
+        if (adaptive != null && measuredSize > 1000)
+            capacity += .65 * (1 - Math.exp(-(measuredSize - 1000) / 1000.0));
         s.reset(growth);
         projectBall(growth);
         Arrays.fill(mask, (byte) 0);
@@ -1898,8 +2040,8 @@ final class RunEngine {
             }
             int w = (maxX - minX + 1) * 2, h = (maxY - minY + 1) * 2;
             double depth = Math.min(1, Math.max(0, (maxY * 2 - 92) / 92.0));
-            double limit = (24 + 50 * growth) * (.78 + .46 * depth);
-            if (Math.max(w, h) > 1.42 * limit || tail > 480 + 470 * growth) {
+            double limit = (24 + 50 * capacity) * (.78 + .46 * depth);
+            if (Math.max(w, h) > 1.42 * limit || tail > 480 + 470 * capacity) {
                 for (int j = 0; j < tail; j++) oversize[queue[j]] = true;
             }
         }
@@ -1967,6 +2109,8 @@ final class RunEngine {
                     sumX = 0,
                     ice = 0,
                     gold = 0,
+                    red = 0,
+                    lime = 0,
                     brown = 0;
             while (head < tail) {
                 int j = queue[head++], x = j % GRID_W, y = j / GRID_W;
@@ -1979,6 +2123,10 @@ final class RunEngine {
                     int c = p[y * 2 * WIDTH + x * 2];
                     if (objectColor(c) == 2) ice++;
                     if (trunkColor(c)) brown++;
+                    if (adaptive != null) {
+                        if (r(c) > 163 && r(c) > g(c) + 72 && b(c) < 135) red++;
+                        if (g(c) > 156 && g(c) > r(c) + 42 && b(c) < 137) lime++;
+                    }
                     if (r(c) > 195 && g(c) > 145 && b(c) < 140) gold++;
                 }
                 // The scan leaves an empty one-cell border on every side.
@@ -2026,9 +2174,9 @@ final class RunEngine {
             // less likely to fit than a nearby object of the same pixel size.
             // These are estimates, not game-specific eligibility thresholds.
             double depth = Math.min(1, Math.max(0, (base - 92) / 92.0));
-            double limit = (24 + 50 * growth) * (.78 + .46 * depth);
+            double limit = (24 + 50 * capacity) * (.78 + .46 * depth);
             double relativeSize = extent / limit;
-            if (relativeSize > 1.42 || tail > 480 + 470 * growth) continue;
+            if (relativeSize > 1.42 || tail > 480 + 470 * capacity) continue;
             double quality = Math.min(5, Math.sqrt(tail)) * (.82 + .78 * depth);
             quality /= 1 + Math.max(0, relativeSize - .58) * 1.8;
             if (h > w * 2.7 || w > h * 3) quality *= .65;
@@ -2044,7 +2192,13 @@ final class RunEngine {
                     && Math.abs(x - WIDTH / 2) < halfSpan[base] + 14) {
                 quality *= .65;
             }
-            s.offer(x, base, quality);
+            int type = AdaptivePlan.PLAIN;
+            if (adaptive != null && color == 1 && tail >= 10) {
+                if (red * 8 >= tail && (lime + gold) * 8 >= tail) type = AdaptivePlan.GIFT;
+                else if (ice * 2 >= tail) type = AdaptivePlan.ICE;
+                else if (gold * 2 >= tail) type = AdaptivePlan.GOLD;
+            }
+            s.offer(x, base, quality, type, relativeSize);
         }
         return s;
     }
@@ -2258,6 +2412,7 @@ final class RunEngine {
     }
 
     private Action arc(CirclePlan.Leg leg, float forward) {
+        cameraMoved = leg.yaw != 0;
         lastSteer = leg.steer;
         lastLane = laneFor(leg.steer);
         steerValid = moved = true;
@@ -2274,7 +2429,8 @@ final class RunEngine {
         boolean jam =
                 stuck >= 2 && !earning && (s.n > 0 || s.risk[center] >= OPEN_RISK || stuck >= 3);
         boolean dry =
-                moved
+                adaptive == null
+                        && moved
                         && !productive
                         && (lowScore
                                 || weakRoute(s, now)
@@ -2283,6 +2439,7 @@ final class RunEngine {
                 s.risk[center] >= MAX_LANE_RISK || lastLane >= 0 && s.risk[lastLane] >= .84;
         long limit = telemetry.finalSeconds(now) ? 315 : 1000;
         if ((jam || blocked || dry) && now - correctedAt >= (jam ? 950 : blocked ? 720 : 2100)) {
+            if (adaptive != null) adaptive.forgetMotion();
             rememberFailure(now);
             int side = openSide(s);
             if (now - correctedAt < 3200 && deflections > 0 && !productive) side = -escapeSide;
@@ -2333,8 +2490,12 @@ final class RunEngine {
                     confidence *= .4;
             }
         }
-        CirclePlan.Leg leg =
-                circle.next(s.growth, hybrid, target, confidence, productive, nearEnd, limit);
+        CirclePlan.Leg leg;
+        if (adaptive != null) {
+            Target route =
+                    adaptive.choose(s, blockedUntil, now, elapsed, steerValid ? lastSteer : 0);
+            leg = adaptive.next(circle, s, route, openSide(s), now, elapsed, limit);
+        } else leg = circle.next(s.growth, hybrid, target, confidence, productive, nearEnd, limit);
         if (!available(s, laneFor(leg.steer), now)) {
             int lane = openLane(s, now);
             if (lane < 0) return arc(circle.avoid(escapeSide, escapeSide * .5f, true, limit), .85f);
@@ -2342,6 +2503,7 @@ final class RunEngine {
                     new CirclePlan.Leg(laneDirection(lane), 0, Math.min(450, limit)),
                     blocked ? -.18f : -.75f);
         }
+        if (adaptive != null) adaptive.dispatched(s, leg.steer, now);
         return arc(leg, -1);
     }
 
@@ -2349,15 +2511,19 @@ final class RunEngine {
         long before = lastGrowth;
         updateProgress(px, now);
         boolean grew = lastGrowth > before;
+        double motion = moved && previous != null ? motion(px, previous) : -1;
         boolean quiet =
-                moved
-                        && previous != null
-                        && (motion(px, previous) < LOW_MOTION_THRESHOLD
-                                || (!grew && fixedScenery(px, previous)));
+                motion >= 0
+                        && (motion < LOW_MOTION_THRESHOLD || (!grew && fixedScenery(px, previous)));
         stuck = quiet && !grew ? stuck + 1 : 0;
         previous = px;
         Scene scene = analyze(px, elapsed, now);
         recallFailures(px, now);
+        if (adaptive != null) {
+            boolean sparse = weakRoute(scene, now) || sizeFresh(now) && now - lastGrowth >= 2500;
+            adaptive.observe(px, telemetry, now, productive(now), sparse, motion, cameraMoved);
+            adaptive.recall(scene, view, now, grew || telemetry.gain(now));
+        }
         if (mode != Mode.SMART) return orbit(scene, now, elapsed);
         int center = LANES / 2;
         if (escapeStage == 1) {

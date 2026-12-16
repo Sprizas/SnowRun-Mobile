@@ -82,7 +82,7 @@ public class MainActivity extends Activity {
         TextView title = text("Snow Run Mobile", 28, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
-        TextView version = text("V0.18 • Experimental", 15, MUTED);
+        TextView version = text("V0.19 • Experimental", 15, MUTED);
         version.setGravity(Gravity.CENTER);
         layout.addView(version);
 
@@ -193,21 +193,6 @@ public class MainActivity extends Activity {
         LinearLayout tuning = new LinearLayout(this);
         tuning.setOrientation(LinearLayout.VERTICAL);
         layout.addView(tuning);
-        slider(tuning, "Ring radius", RADIUS_KEY, 50, 85, CirclePlan.DEFAULT_RADIUS);
-        slider(tuning, "Camera turn strength", GAIN_KEY, 60, 160, CirclePlan.DEFAULT_GAIN);
-        CheckBox reverse = new CheckBox(this);
-        reverse.setText("Reverse camera drag");
-        reverse.setTextColor(Color.WHITE);
-        reverse.setChecked(prefs.getBoolean(REVERSE_KEY, false));
-        reverse.setOnCheckedChangeListener(
-                (b, on) -> prefs.edit().putBoolean(REVERSE_KEY, on).apply());
-        tuning.addView(reverse);
-        tuning.addView(
-                text(
-                        "Watch the first turn. Lower strength if it passes a quarter turn, or raise"
-                            + " it if it falls short. Reverse drag if it turns left.",
-                        14,
-                        MUTED));
         Mode current = Mode.parse(prefs.getString(MODE_KEY, Mode.SMART.name()));
         for (Mode mode : Mode.values()) {
             RadioButton radio = new RadioButton(this);
@@ -225,17 +210,42 @@ public class MainActivity extends Activity {
                     if (checked == null) return;
                     Mode mode = (Mode) checked.getTag();
                     prefs.edit().putString(MODE_KEY, mode.name()).apply();
+                    tuning.removeAllViews();
+                    if (mode != Mode.SMART) addTuning(tuning, mode);
                     tuning.setVisibility(mode == Mode.SMART ? View.GONE : View.VISIBLE);
                     detail.setText(
                             mode == Mode.SMART
                                     ? "Visual pickup routes and obstacle recovery."
                                     : mode == Mode.CIRCLE
                                             ? "Walk inward and orbit the fountain with moving"
-                                                  + " camera turns."
-                                            : "Follow the circle and steer through promising pickup"
-                                                  + " groups.");
+                                                    + " camera turns."
+                                            : mode == Mode.ADAPTIVE
+                                                    ? "Plan pickup chains, adjust turns to scoring"
+                                                          + " and change course when points slow"
+                                                          + " down. These settings are saved"
+                                                          + " separately."
+                                                    : "Follow the circle and steer through"
+                                                          + " promising pickup groups.");
                 });
         group.check(group.getChildAt(current.ordinal()).getId());
+    }
+
+    private void addTuning(LinearLayout tuning, Mode mode) {
+        slider(tuning, "Ring radius", mode.key(RADIUS_KEY), 50, 85, mode.radius());
+        slider(tuning, "Camera turn strength", mode.key(GAIN_KEY), 60, 160, mode.gain());
+        CheckBox reverse = new CheckBox(this);
+        reverse.setText("Reverse camera drag");
+        reverse.setTextColor(Color.WHITE);
+        reverse.setChecked(prefs.getBoolean(mode.key(REVERSE_KEY), mode == Mode.ADAPTIVE));
+        reverse.setOnCheckedChangeListener(
+                (b, on) -> prefs.edit().putBoolean(mode.key(REVERSE_KEY), on).apply());
+        tuning.addView(reverse);
+        tuning.addView(
+                text(
+                        "Watch the first turn. Lower strength if it passes a quarter turn, or raise"
+                                + " it if it falls short. Reverse drag if it turns left.",
+                        14,
+                        MUTED));
     }
 
     private void slider(

@@ -19,6 +19,8 @@ final class CirclePlan {
     }
 
     void reset() {
+        ring = radius;
+        lastAim = 0;
         inward = Math.round((1 - radius) * 4500) + 500;
         entry = 1350; // 5 x 150 ms right pulses with four 150 ms gaps
         untilNudge = 0;
@@ -100,6 +102,65 @@ final class CirclePlan {
             }
             untilNudge -= ms;
         }
+        return new Leg(steer, yaw, ms);
+    }
+
+    // The opening remains calibrated to the user's radius and sensitivity.
+    // Once tangent, smooth the radius and let strong chains suppress routine yaw.
+    private double ring;
+    private float lastAim;
+
+    Leg adaptive(
+            double growth,
+            float target,
+            double confidence,
+            boolean chain,
+            boolean change,
+            boolean finish,
+            long limit,
+            double density,
+            double motionScale) {
+        if (inward > 0 || entry > 0)
+            return next(growth, true, target, confidence, chain, finish, limit);
+        double desiredRing = radius + .11 * growth + .10 * (.5 - density) + (change ? .055 : 0);
+        ring = ring * .64 + .36 * Math.min(.94, Math.max(.46, desiredRing));
+        long period = Math.round(2 * Math.PI * 4500 * ring / (12 * motionScale));
+        float aim = (float) (target * confidence * (finish ? 1 : .92));
+        float blend = change ? .15f : chain ? .55f : .30f;
+        steer = steer * blend + aim * (1 - blend);
+        if (Math.abs(steer) < .065) steer = 0;
+        long ms =
+                Math.min(
+                        limit,
+                        finish
+                                ? 480
+                                : change ? 640 : Math.abs(steer) > .57 ? 690 : chain ? 1000 : 905);
+        float yaw = 0;
+        untilNudge -= ms;
+        if (!finish && untilNudge <= 0) {
+            // Isolated demands can be met by the joystick alone. Confirm a persistent
+            // bearing before spending a second touch or changing the camera frame.
+            if (change || Math.abs(steer) > (chain ? .60 : .49) && lastAim * steer > .22) {
+                yaw = drag(steer * (chain ? 12 : change ? 32 : 21) * motionScale);
+                untilNudge = change ? 1220 : Math.max(1450, period);
+            } else if (confidence < .60 || untilNudge <= -period) {
+                // Even during a streak, keep a shallow orbit if there is no target.
+                // Don't turn against an active side detour.
+                if (steer * side >= -.2f) {
+                    yaw =
+                            drag(
+                                    side
+                                            * (chain
+                                                    ? 12
+                                                    : confidence >= .6
+                                                            ? 18
+                                                            : density > .65 ? 21 : 28)
+                                            * motionScale);
+                    untilNudge = period;
+                }
+            }
+        }
+        lastAim = aim;
         return new Leg(steer, yaw, ms);
     }
 }

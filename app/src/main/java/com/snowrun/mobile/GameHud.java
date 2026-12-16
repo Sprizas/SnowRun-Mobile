@@ -22,6 +22,7 @@ final class GameHud {
         final float[][] glyph = new float[11][80];
         // 48 x 18 yellow-pixel masks for displayed times 0:00 through 1:30.
         final long[][] clock = new long[91][14];
+        final float[][] font = new float[11][];
         final int[] ink = new int[91];
 
         Patterns(InputStream stream) throws IOException {
@@ -45,6 +46,17 @@ final class GameHud {
                         ink[s] += bit;
                     }
                 }
+                for (int d = 0; d < font.length; d++) {
+                    float[] cell = font[d] = new float[(d == 10 ? 36 : 10) * 12];
+                    String row = read(in, cell.length * 2);
+                    double sum = 0;
+                    for (int i = 0; i < cell.length; i++) {
+                        cell[i] = Integer.parseInt(row.substring(2 * i, 2 * i + 2), 16) - 128;
+                        sum += cell[i] * cell[i];
+                    }
+                    if (sum == 0) throw new IOException("Empty score template");
+                    for (int i = 0; i < cell.length; i++) cell[i] /= Math.sqrt(sum);
+                }
             }
         }
 
@@ -56,6 +68,7 @@ final class GameHud {
     }
 
     private final Patterns patterns;
+    private final ColorScore color = new ColorScore();
     private final long[] bits = new long[14];
     private final int[] gray = new int[SW * SH], queue = new int[SW * SH];
     private final boolean[] mask = new boolean[SW * SH];
@@ -139,7 +152,7 @@ final class GameHud {
             found = value;
             if (++votes == 2) return value;
         }
-        return found;
+        return found >= 0 ? found : color.read(pixels, rise, patterns.font);
     }
 
     private void components(int threshold) {

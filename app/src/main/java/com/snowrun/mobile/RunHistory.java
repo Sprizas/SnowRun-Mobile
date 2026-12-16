@@ -31,8 +31,8 @@ final class RunHistory {
         public void onCreate(SQLiteDatabase db) {
             db.execSQL(
                     "CREATE TABLE runs (id INTEGER PRIMARY KEY, mode TEXT NOT NULL, ended INTEGER"
-                        + " NOT NULL, elapsed INTEGER NOT NULL, points INTEGER, source TEXT NOT"
-                        + " NULL)");
+                            + " NOT NULL, elapsed INTEGER NOT NULL, points INTEGER, source TEXT NOT"
+                            + " NULL)");
         }
 
         public void onUpgrade(SQLiteDatabase db, int before, int after) {
@@ -59,9 +59,10 @@ final class RunHistory {
     }
 
     static final class Stats {
+        private static final int MODES = RunEngine.Mode.values().length;
         final List<Row> latest = new ArrayList<>();
-        final long[] runs = new long[3], valid = new long[3], best = new long[3];
-        final double[] mean = new double[3];
+        final long[] runs = new long[MODES], valid = new long[MODES], best = new long[MODES];
+        final double[] mean = new double[MODES];
     }
 
     private void run(Consumer<SQLiteDatabase> job) {
@@ -76,7 +77,7 @@ final class RunHistory {
                                                 Toast.makeText(
                                                                 app,
                                                                 "Could not access local run"
-                                                                    + " history",
+                                                                        + " history",
                                                                 Toast.LENGTH_LONG)
                                                         .show());
                     }
@@ -128,7 +129,7 @@ final class RunHistory {
                     try (Cursor c =
                             db.rawQuery(
                                     "SELECT id,ended,points,mode,source FROM runs ORDER BY id DESC"
-                                        + " LIMIT 20",
+                                            + " LIMIT 20",
                                     null)) {
                         while (c.moveToNext()) stats.latest.add(new Row(c));
                     }

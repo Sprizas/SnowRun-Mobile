@@ -1,11 +1,11 @@
-# Snow Run Mobile V0.18
+# Snow Run Mobile V0.19
 
 An experimental native Android controller for Snowball Run. The objective is to maximize points across consecutive runs. No point threshold stops the controller. Snowball size helps estimate pickup eligibility.
 
 ## On the phone
 
 1. Open Snow Run Mobile and review the Accessibility disclosure. Enable the service and the floating macro. Choose a mode before pressing START.
-2. Open Roblox in landscape. Stand near the Snow Run entrance and tap the floating START control. The selected mode appears on the button. The initial setting is Smart.
+2. Open Roblox in landscape. Stand near the Snow Run entrance and tap the floating START control. The selected mode appears on the button. Smart is the initial setting. An update keeps the saved selection. Choose **Hybrid 0.19** to try the new planner.
 3. STOP ends the session. A finite touch already in progress may finish. Turning the macro off hides the overlay and keeps Accessibility enabled. Leaving Roblox, locking the phone or losing permission stops the session. A new START is required.
 4. Return to the app to compare scores. **Show recent scores** displays the latest 20 results. Tap a row to enter a correction. Uninstalling or clearing app data removes local history.
 
@@ -13,9 +13,29 @@ An experimental native Android controller for Snowball Run. The objective is to 
 | --- | --- | --- |
 | Smart | V0.17 visual planner with updated terrain, timer and label handling | Chooses a reachable pickup and checks nearby pickups and follow-ups. This is the default comparison mode. |
 | Circle | Inward walk, gradual right turn, then repeated left camera movements while walking | The first turn should be about 90 degrees. Camera sensitivity and joystick settings affect the path. |
-| Hybrid | Uses the same arc as Circle and steers toward clusters when the visual evidence is strong | Check whether detours sustain scoring or take the ball away from the useful ring. |
+| Hybrid 0.18 | Uses the same arc as Circle and steers toward clusters when the visual evidence is strong | Check whether detours sustain scoring or take the ball away from the useful ring. |
+| Hybrid 0.19 | Rechecks up to five pickups per route, adapts the orbit and monitors scoring | Check the first right turn and compare the number of long gaps in collection. |
 
-Circle and Hybrid default to a 70% radius and 100% turn strength. Start with Circle to check turn direction. If the first turn goes left, enable **Reverse camera drag**. Lower strength for an overshoot or raise it for an undershoot. The radius slider adjusts the inward approach and the period of the subsequent turns. It is an estimate based on walking time. The app does not know the player's world coordinates.
+Hybrid 0.19 has separate settings, initially **60% radius, 80% camera strength and reverse drag enabled**. These come from the supplied Xiaomi screenshots. Existing Hybrid history appears under Hybrid 0.18. Each mode has a separate average and best score.
+
+Circle and Hybrid 0.18 default to a 70% radius and 100% turn strength. Start with Circle to check turn direction. If the first turn goes left, enable **Reverse camera drag**. Lower strength for an overshoot or raise it for an undershoot. The radius slider adjusts the inward approach and the period of the subsequent turns. It is an estimate based on walking time. The app does not know the player's world coordinates.
+
+## Phone support
+
+The app uses Android 11 or later (API 30+) because it captures the screen through the Accessibility service. Run Roblox full-screen in landscape with an English game interface and standard touch controls. There is no processor-specific native library. OEM restrictions on Accessibility, protected screens, unusual HUD settings, custom thumbsticks and split-screen layouts can affect operation.
+
+At startup the app checks the edges for black bars. Depending on the screen shape it compares the known menu and arena artwork at several scales and offsets. It rechecks on transitions, repeated misses and resolution changes. The joystick and camera use the visible game area. The Start Run tap uses the matched button's position. A shifted score crop is accepted only with a clock match. The title and button still have to pass the start checks.
+
+JVM tests exercise rendered interface templates at 1280 × 720, 1920 × 1080, 2160 × 1080, 2340 × 1080, 2400 × 1080, 2520 × 1080, 2712 × 1220 and 3200 × 1440. Physical-device compatibility, battery use and scoring remain unverified.
+
+## How Hybrid 0.19 chooses a route
+
+- Each frame supplies up to 84 proposals. The planner evaluates chains of up to five distinct pickup cells. It discounts gaps, sharp reversals, risky terrain and repeated views of depleted lanes. It shortens the chain near the end and lengthens it again when the clock gains time.
+- The planner estimates object eligibility using apparent size, depth and snowball growth. The eligibility estimate continues to change above 1,000 cm. Oversized objects remain passable. A large object gets extra weight only when it appears to fit.
+- Recent point gains, growth and a visible combo banner favor a continuous path. A drop in points per second can prompt a forward diversion. Repeated stationary scenery can trigger a moving escape. A missing score alone does not count as a drop.
+- The orbit changes with density and growth. A steady path gets longer bounded strokes. Persistent side targets can add camera motion to the same gesture. Turn strength also uses observed scene changes on strokes without camera motion.
+- Visual cues for time and multiplier awards briefly favor similar nearby objects. This is a heuristic. The game clock determines remaining time. No exact combo value or guaranteed bonus item identity is inferred.
+- For a fair test, alternate batches of Hybrid 0.18 and Hybrid 0.19 with matching settings. Correct estimates from the visible final score, keep low runs, and compare the median, mean and lowest scores as well as the best. Replays can test decisions and score reading. Only actual runs can tell how the new steering affects points.
 
 ## Port and navigation
 
@@ -32,7 +52,7 @@ The supplied AutoHotkey script uses relative screen regions, a backward step, a 
 
 Android SQLite stores completion time, elapsed time, mode, points and reading source in app-private storage. The summary includes all saved runs for each mode and counts how many have a usable result. Average and best include settled readings at 0:00 and manual corrections. Earlier or uncertain samples are estimates and are excluded. Missing readings stay unknown. A cancelled session can end before a result is available.
 
-The score and clock reader uses local templates in `app/src/main/assets/hud.txt`. The first 11 lines are normalized 8 by 10 digit and S patterns. The next 91 lines are binary 48 by 18 clock masks. They were derived from the supplied V0.17 recording. Effects, display scaling and game UI changes can cause errors. Score digits can keep changing after the clock reaches zero. Check the history against the visible HUD during initial testing.
+The score and clock reader uses local templates in `app/src/main/assets/hud.txt`. The first 11 lines are normalized 8 by 10 digit and S patterns. The next 91 lines are binary 48 by 18 clock masks. These patterns came from the supplied V0.17 recording. The last 11 lines contain normalized digit and prefix templates derived from the V0.18 Smart and Circle videos for dark red score gradients. The fallback checks digit spacing, contrast and the full prefix. It rejects ambiguous readings and tries again on a later frame. Effects, display scaling and game UI changes can cause errors. Score digits can keep changing after the clock reaches zero. Check the history against the visible HUD during initial testing.
 
 The package and service are unchanged. Accessibility can inspect the active window, capture the whole display and dispatch touch gestures. The service checks that Roblox is foreground before capture and dispatch. Captures are processed in memory. The app has no internet or storage permission. No root, ADB, Wi-Fi debugging, remote OCR or connected computer is needed for operation. Roblox still requires its usual game connection. Use only where automation is permitted.
 

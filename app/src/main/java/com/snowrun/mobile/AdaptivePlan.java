@@ -1,0 +1,236 @@
+package com.snowrun.mobile;
+
+import static com.snowrun.mobile.RunEngine.*;
+
+import java.util.Arrays;
+
+/** Short-horizon controller in screen space. Scratch storage is bounded by the scene capacity. */
+final class AdaptivePlan {
+    static final int PLAIN = 0, GIFT = 1, ICE = 2, GOLD = 3;
+    private static final int CAPACITY = LANES * PER_LANE;
+    private final double[] reward = new double[CAPACITY], penalties = new double[LANES];
+    private final double[][] future = new double[5][CAPACITY];
+    private final long[][] cells = new long[5][CAPACITY];
+    private final int[][] views = new int[5][48];
+    private final int[] lanes = new int[5], priorView = new int[48];
+    private final long[] until = new long[5];
+    private final long[] favoredUntil = new long[4];
+    private int index, pendingType, previousLane;
+    private long seenAt, lastBanner, comboUntil, poorSince, redirectUntil, lastRedirect;
+    private double previousLoot;
+    private float redirect;
+    boolean chain, poor;
+    private double motionScale;
+    private final RewardCues cues = new RewardCues();
+
+    void reset() {
+        Arrays.fill(until, 0);
+        Arrays.fill(favoredUntil, 0);
+        index = 0;
+        comboUntil = redirectUntil = 0;
+        lastBanner = lastRedirect = -5000;
+        motionScale = 1;
+        forgetMotion();
+    }
+
+    void forgetMotion() {
+        pendingType = PLAIN;
+        comboUntil = 0;
+        previousLane = -1;
+        poorSince = -1;
+        chain = poor = false;
+        redirectUntil = 0;
+    }
+
+    // One score window may be noisy. Keep a little hysteresis before abandoning a chain.
+    void observe(
+            int[] pixels,
+            RunTelemetry telemetry,
+            long now,
+            boolean growing,
+            boolean sparse,
+            double motion,
+            boolean cameraMoved) {
+        int cue = cues.read(pixels);
+        if ((cue & RewardCues.COMBO) != 0 || telemetry.chain(now)) comboUntil = now + 1450;
+        boolean bonus = telemetry.bonus(now);
+        if (bonus || (cue & (RewardCues.TIME | RewardCues.MULTIPLIER)) != 0) {
+            // A nearby pickup followed by an award is weak evidence only. Keep the
+            // preference local to this run and never assign a screen banner a target.
+            if (now - lastBanner > 2200 && pendingType != PLAIN && now - seenAt <= 1550)
+                favoredUntil[pendingType] = now + 16000;
+            lastBanner = now;
+        }
+        if (bonus) {
+            redirectUntil = 0;
+            poorSince = -1;
+        }
+        boolean lag = telemetry.weakPace(now);
+        boolean earning = telemetry.earning(now) && !lag;
+        chain = !lag && (earning || growing || now < comboUntil);
+        if ((lag || sparse) && !chain && !bonus) {
+            if (poorSince < 0) poorSince = now;
+        } else poorSince = -1;
+        poor = poorSince >= 0 && (now - poorSince >= 650 || telemetry.slow(now));
+        if (chain) redirectUntil = 0;
+        // Don't confuse a fast camera drag with forward progress.
+        if (motion >= 0 && !cameraMoved)
+            motionScale = .68 * motionScale + .32 * Math.min(1.2, Math.max(.78, motion / 23));
+    }
+
+    private static boolean similar(int[] a, int[] b) {
+        int diff = 0, features = 0;
+        for (int i = 0; i < a.length; i++) {
+            int u = a[i], v = b[i];
+            if (Math.min(r(v), Math.min(g(v), b(v))) < 195) features++;
+            diff += Math.abs(r(u) - r(v)) + Math.abs(g(u) - g(v)) + Math.abs(b(u) - b(v));
+        }
+        return features >= 5 && diff < 3 * a.length * 15;
+    }
+
+    // A view is depleted only if a productive pass lost loot. New spawns cancel the discount.
+    void recall(Scene s, int[] view, long now, boolean gained) {
+        Arrays.fill(penalties, 1);
+        if (gained
+                && previousLane >= 0
+                && now - seenAt < 1750
+                && previousLoot >= 4
+                && s.loot[previousLane] < previousLoot * .45) {
+            int k = index++ % until.length;
+            lanes[k] = previousLane;
+            until[k] = now + 4800;
+            System.arraycopy(priorView, 0, views[k], 0, view.length);
+        }
+        System.arraycopy(view, 0, priorView, 0, view.length);
+        for (int i = 0; i < until.length; i++) {
+            int l = lanes[i];
+            if (until[i] <= now || !similar(view, views[i])) continue;
+            if (s.loot[l] >= 9) until[i] = 0;
+            else penalties[l] = .48;
+        }
+    }
+
+    void dispatched(Scene s, float steer, long now) {
+        previousLane = laneFor(steer);
+        previousLoot = s.loot[previousLane];
+        seenAt = now;
+        pendingType = PLAIN;
+        double best = 0;
+        for (int i = 0; i < s.n; i++) {
+            Candidate c = s.items[i];
+            if (c.type == PLAIN || c.base < 113 || Math.abs(c.direction - steer) > .22) continue;
+            double near = c.base - 100 * Math.abs(c.direction - steer);
+            if (near > best) {
+                best = near;
+                pendingType = c.type;
+            }
+        }
+    }
+
+    static int horizon(long elapsed) {
+        return elapsed >= 87800
+                ? 1
+                : elapsed >= 85400 ? 2 : elapsed >= 81800 ? 3 : elapsed >= 77000 ? 4 : 5;
+    }
+
+    // Work from far to near in successive depth layers. A route must advance
+    // in perspective and cannot earn credit twice for a fragmented pickup.
+    Target choose(Scene s, long[] blocked, long now, long elapsed, float heading) {
+        int steps = horizon(elapsed);
+        for (int i = 0; i < s.n; i++) {
+            Candidate a = s.items[i];
+            int l = a.lane;
+            double gain = a.value * (1 - .82 * s.risk[l]) * penalties[l];
+            if (blocked[l] > now || s.risk[l] >= MAX_LANE_RISK) gain = 0;
+            if (a.type != PLAIN)
+                gain *= now < favoredUntil[a.type] ? 1.45 : a.type == GIFT ? 1.13 : 1.04;
+            if (a.relativeSize > .92) gain *= .72;
+            else if (a.relativeSize > .27 && s.growth > .62)
+                gain *= 1 + Math.min(.52, (s.growth - .62) * 1.25) * a.relativeSize;
+            if (chain && a.base >= 123) gain *= 1.24;
+            reward[i] = future[0][i] = gain;
+            cells[0][i] = a.cell;
+        }
+        for (int d = 1; d < steps; d++)
+            for (int i = 0; i < s.n; i++) {
+                Candidate a = s.items[i];
+                double best = 0;
+                long path = 0;
+                if (reward[i] > 0)
+                    for (int j = 0; j < s.n; j++) {
+                        Candidate b = s.items[j];
+                        int dy = a.base - b.base, dx = Math.abs(a.x - b.x);
+                        if (dy < 11
+                                || dy > 63
+                                || dx > 25 + dy * 1.6 + 25 * s.growth
+                                || (a.cell & cells[d - 1][j]) != 0
+                                || reward[j] == 0) continue;
+                        if (Math.abs(a.lane - b.lane) > 1) {
+                            int cross = (a.lane + b.lane) / 2;
+                            if (s.risk[cross] >= MAX_LANE_RISK || blocked[cross] > now) continue;
+                        }
+                        double distance = dx * .006 + Math.max(0, dy - 24) * (chain ? .017 : .011);
+                        double next = future[d - 1][j] * .82 / (1 + distance);
+                        if (next > best) {
+                            best = next;
+                            path = cells[d - 1][j];
+                        }
+                    }
+                future[d][i] = reward[i] + best;
+                cells[d][i] = a.cell | path;
+            }
+        Target t = s.best;
+        t.score = 0;
+        for (int i = 0; i < s.n; i++) {
+            Candidate a = s.items[i];
+            if (reward[i] <= 0) continue;
+            float steer = a.direction;
+            double near = Math.max(.12, Math.min(1, (a.base - 65) / 85.0));
+            double cost = Math.abs(steer) * .34 + Math.abs(steer - heading) * (chain ? .85 : .30);
+            if (steer * heading < -.09) cost += chain ? 1.15 : .24;
+            for (int l = Math.min(a.lane, LANES / 2) + 1; l < Math.max(a.lane, LANES / 2); l++)
+                cost += s.risk[l];
+            double value = future[steps - 1][i] * (.54 + .46 * near) / (1 + cost);
+            if (steps <= 2) value *= near / (1 + .85 * Math.abs(steer));
+            if (poor && a.lane == previousLane) value *= .53;
+            if (value > t.score) {
+                t.direction = steer;
+                t.lane = a.lane;
+                t.base = a.base;
+                t.score = value;
+            }
+        }
+        return t.score > 0 ? t : null;
+    }
+
+    CirclePlan.Leg next(
+            CirclePlan circle,
+            Scene s,
+            Target t,
+            int openSide,
+            long now,
+            long elapsed,
+            long limit) {
+        if (poor && now - lastRedirect >= 2650) {
+            lastRedirect = now;
+            redirectUntil = now + 1150;
+            redirect = t != null && Math.abs(t.direction) > .21 ? t.direction : .59f * openSide;
+        }
+        boolean change = now < redirectUntil;
+        float aim = change ? redirect : t == null ? 0 : t.direction;
+        double confidence = change ? 1 : t == null ? 0 : Math.min(1, t.score / (chain ? 8.2 : 5.7));
+        long distinct = 0;
+        for (int i = 0; i < s.n; i++) distinct |= s.items[i].cell;
+        double density = Math.min(1, Long.bitCount(distinct) / 12.0);
+        return circle.adaptive(
+                s.growth,
+                aim,
+                confidence,
+                chain,
+                change,
+                elapsed >= 85400,
+                limit,
+                density,
+                motionScale);
+    }
+}

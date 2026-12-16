@@ -581,7 +581,7 @@ public final class RunEngineChecks {
         check(
                 plan.next(1, false, 0, 0, false, false, 1000).ms > 850,
                 "More clearance at larger sizes");
-        for (Mode mode : new Mode[] {Mode.CIRCLE, Mode.HYBRID}) {
+        for (Mode mode : new Mode[] {Mode.CIRCLE, Mode.HYBRID, Mode.ADAPTIVE}) {
             RunEngine e = ready(mode);
             for (int i = 0; i < 7; i++) {
                 int[] p = arena(i % 2 == 0 ? -1 : 0xffe8e8e8);
@@ -613,7 +613,7 @@ public final class RunEngineChecks {
             check(retreat.y > 0 && retreat.yaw != 0, "Two quiet advances cause a moving recovery");
         }
         // Traversable objects must neither become targets nor block a pickup
-        // farther down the same line. Test all three navigation policies.
+        // farther down the same line. Test all navigation policies.
         for (Mode mode : Mode.values())
             for (int c : new int[] {0xffad25de, RED, 0xff2bcef4, 0xff8c3511}) {
                 int[] p = arena(-1);
@@ -728,6 +728,275 @@ public final class RunEngineChecks {
         expect(e.step(run, 0, 90, 0, T + 113000), MOVE);
     }
 
+    static void adaptiveRoutes() throws Exception {
+        check(
+                Mode.parse("HYBRID") == Mode.HYBRID && Mode.parse("ADAPTIVE") == Mode.ADAPTIVE,
+                "Distinct saved modes");
+        check(
+                Mode.ADAPTIVE.radius() == 60
+                        && Mode.ADAPTIVE.gain() == 80
+                        && !Mode.ADAPTIVE.key(GAIN_KEY).equals(Mode.HYBRID.key(GAIN_KEY)),
+                "Separate tuning");
+        Scene s = new Scene();
+        s.reset(.5);
+        // Prefer a chain over an isolated close object until there is too little time left.
+        s.offer(236, 165, 8, 0, .4);
+        for (int i = 0; i < 5; i++) s.offer(435 + i * 2, 180 - 37 * i, 5, 0, .4);
+        AdaptivePlan planner = new AdaptivePlan();
+        planner.reset();
+        long[] block = new long[LANES];
+        int[] view = new int[48];
+        planner.recall(s, view, T, false);
+        Target route = planner.choose(s, block, T, 1000, 0);
+        check(
+                route.direction > 0 && route.base == 180,
+                "Prefer forward chain "
+                        + route.direction
+                        + " base "
+                        + route.base
+                        + " score "
+                        + route.score);
+        block[route.lane] = T + 3000;
+        check(planner.choose(s, block, T, 1000, 0).direction < 0, "A blocked chain cannot win");
+        Arrays.fill(block, 0);
+        check(
+                planner.choose(s, block, T, 89000, 0).direction < 0,
+                "Collect the nearer pickup before zero");
+        check(
+                AdaptivePlan.horizon(89000) == 1
+                        && AdaptivePlan.horizon(83900) == 3
+                        && AdaptivePlan.horizon(1000) == 5,
+                "Time-based planning depth");
+        // Adjacent fragments sharing the same cell cannot inflate the chain.
+        s.reset(.8);
+        s.offer(230, 160, 6, 0, .4);
+        s.offer(445, 160, 5, 0, .4);
+        s.offer(448, 142, 5, 0, .4);
+        check(planner.choose(s, block, T, 1000, 0).direction < 0, "One reward per cell");
+        s.reset(1);
+        s.offer(239, 160, 5, 0, .16);
+        s.offer(439, 160, 5, 0, .70);
+        check(planner.choose(s, block, T, 60000, 0).direction > 0, "Large eligible items late");
+        // We saw a particular gift on the approach and then the timer rose.
+        s.reset(.5);
+        s.offer(239, 160, 5, AdaptivePlan.GIFT, .4);
+        planner.dispatched(s, -.4f, T);
+        RunTelemetry run = new RunTelemetry();
+        run.reset(T - 89000);
+        run.update(T, 1, 1000);
+        run.update(T + 650, 6, 1050);
+        check(
+                run.bonus(T + 650) && AdaptivePlan.horizon(run.routeTime(T + 650)) > 1,
+                "Bonus extends horizon");
+        planner.observe(frame(-1), run, T + 650, false, false, 18, false);
+        s.offer(439, 160, 6, 0, .4);
+        check(planner.choose(s, block, T + 650, 4000, 0).direction < 0, "Brief award association");
+        check(
+                planner.choose(s, block, T + 18000, 4000, 0).direction > 0,
+                "Transient preference decays");
+        planner.reset();
+        s.reset(.4);
+        s.offer(239, 160, 12, 0, .4);
+        planner.recall(s, view, T, false);
+        planner.dispatched(s, -.4f, T);
+        s.reset(.4);
+        s.offer(239, 160, 5, 0, .4);
+        s.offer(439, 160, 4, 0, .4);
+        planner.recall(s, view, T + 1000, true);
+        check(planner.choose(s, block, T + 1000, 3000, 0).direction > 0, "Depleted lane discount");
+        Arrays.fill(view, -1);
+        planner.recall(s, view, T + 1500, false);
+        check(
+                planner.choose(s, block, T + 1500, 3000, 0).direction < 0,
+                "Do not penalize new scenery");
+        Arrays.fill(view, 0);
+        planner.recall(s, view, T + 6000, false);
+        check(planner.choose(s, block, T + 6000, 3000, 0).direction < 0, "Expired memory");
+        planner.reset();
+        run.reset(T);
+        int[] clear = frame(-1);
+        for (int i = 0; i < 3; i++) run.update(T + i * 800, 90 - i, 100 + i * 100);
+        planner.observe(clear, run, T + 1600, false, false, 28, false);
+        check(planner.chain && !planner.poor, "Protect continuous gains");
+        for (int i = 3; i < 7; i++) {
+            run.update(T + i * 800, 90 - i, 300);
+            planner.observe(clear, run, T + i * 800, false, false, 28, false);
+        }
+        check(planner.poor && !planner.chain, "Points have plateaued");
+        CirclePlan orbit = new CirclePlan(60, 80);
+        orbit.reset();
+        for (int i = 0; i < 5; i++) orbit.next(.4, true, 0, 0, false, false, 1000);
+        CirclePlan.Leg leg = planner.next(orbit, s, null, 1, T + 4800, 4800, 1000);
+        check(
+                leg.steer > 0 && leg.yaw > 0 && leg.ms <= 1000,
+                "Moving correction during poor scoring");
+        planner.forgetMotion();
+        check(!planner.poor && !planner.chain, "Reacquire after menu");
+        RewardCues cues = new RewardCues();
+        check(cues.read(clear) == 0, "Snow alone is not a bonus");
+        for (String name : new String[] {"time", "combo", "bonus"}) {
+            int[] p = frame(-1), patch = fixture(name);
+            for (int y = 0; y < 68; y++)
+                System.arraycopy(patch, y * 298, p, (y + 56) * WIDTH + 190, 298);
+            int kind =
+                    name.equals("time")
+                            ? RewardCues.TIME
+                            : name.equals("combo") ? RewardCues.COMBO : RewardCues.MULTIPLIER;
+            check(cues.read(p) == kind, "Award banner " + name);
+        }
+        GameHud reader =
+                new GameHud(
+                        new GameHud.Patterns(
+                                new java.io.FileInputStream("app/src/main/assets/hud.txt")));
+        for (int score : new int[] {60484, 62784, 54896}) {
+            int[] p = fixture("score" + score);
+            check(reader.score(p) == score && reader.seconds(p) == 0, "Gradient score " + score);
+            for (int y = 15; y < 29; y++) Arrays.fill(p, y * 280 + 112, y * 280 + 132, 0xffffbf12);
+            check(reader.score(p) < 0, "Reject covered leading digits");
+        }
+        check(reader.score(fixture("scoreoccluded")) < 0, "Reject star crossing digits");
+    }
+
+    private static BufferedImage draw(
+            BufferedImage src, int w, int h, float x, float y, float sw, float sh) {
+        BufferedImage im = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+        java.awt.Graphics2D g = im.createGraphics();
+        g.setRenderingHint(
+                java.awt.RenderingHints.KEY_INTERPOLATION,
+                java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.drawImage(
+                src,
+                Math.round(x),
+                Math.round(y),
+                Math.round(x + sw),
+                Math.round(y + sh),
+                0,
+                0,
+                src.getWidth(),
+                src.getHeight(),
+                null);
+        g.dispose();
+        return im;
+    }
+
+    static int[] normalize(BufferedImage physical, GameLayout layout) {
+        return draw(
+                        physical,
+                        WIDTH,
+                        HEIGHT,
+                        -layout.x * WIDTH / layout.w,
+                        -layout.y * HEIGHT / layout.h,
+                        physical.getWidth() * WIDTH / layout.w,
+                        physical.getHeight() * HEIGHT / layout.h)
+                .getRGB(0, 0, WIDTH, HEIGHT, null, 0, WIDTH);
+    }
+
+    static void layouts() {
+        check(!GameLayout.landscape(1080, 2400) && !GameLayout.landscape(0, 0), "Reject portrait");
+        GameLayout bars =
+                GameLayout.viewport(
+                        2400, 1080, (x, y) -> x < 70 || x >= 2320 || y < 32 || y >= 1040 ? 0 : -1);
+        check(
+                bars.x == 70 && bars.y == 32 && bars.w == 2250 && bars.h == 1008,
+                "Asymmetric safe area");
+        check(GameLayout.viewport(1920, 1080, (x, y) -> 0).w == 1920, "Ignore loading screen");
+        int[][] phones = {
+            {1280, 720},
+            {1920, 1080},
+            {2160, 1080},
+            {2340, 1080},
+            {2400, 1080},
+            {2520, 1080},
+            {2712, 1220},
+            {3200, 1440}
+        };
+        BufferedImage ref = new BufferedImage(WIDTH, HEIGHT, BufferedImage.TYPE_INT_RGB);
+        ref.setRGB(0, 0, WIDTH, HEIGHT, entrance(), 0, WIDTH);
+        BufferedImage play = new BufferedImage(WIDTH, HEIGHT, BufferedImage.TYPE_INT_RGB);
+        // End Run anchor from the supplied V0.18 frames. Other tests deliberately use
+        // a shifted button to exercise the broader arena search region.
+        int[] fieldPixels = frame(-1);
+        paste(fieldPixels, running, 409, 71);
+        play.setRGB(0, 0, WIDTH, HEIGHT, fieldPixels, 0, WIDTH);
+        BufferedImage offsetPlay = new BufferedImage(WIDTH, HEIGHT, BufferedImage.TYPE_INT_RGB);
+        offsetPlay.setRGB(0, 0, WIDTH, HEIGHT, arena(-1), 0, WIDTH);
+        for (int[] phone : phones) {
+            int w = phone[0], h = phone[1];
+            GameLayout screen = new GameLayout(0, 0, w, h);
+            check(GameLayout.landscape(w, h), "Landscape " + w);
+            for (float dx : new float[] {-1, 0, 1})
+                for (float dy : new float[] {-1, 0, 1})
+                    check(
+                            screen.contains(
+                                    screen.px(.214f) + dx * .072f * h,
+                                    screen.py(.72f) + dy * .072f * h),
+                            "Joystick stays on screen");
+            for (float drag : new float[] {-.25f, .25f})
+                check(screen.contains(screen.px(cameraEnd(drag)), screen.py(.59f)), "Camera safe");
+            for (GameLayout layout : screen.variants()) {
+                BufferedImage physical = draw(ref, w, h, layout.x, layout.y, layout.w, layout.h);
+                RunEngine e = fresh();
+                GameLayout selected =
+                        GameLayout.select(
+                                screen.variants(),
+                                candidate -> e.layoutScore(normalize(physical, candidate)));
+                check(selected != null, "Layout anchor " + w + " x " + h);
+                int[] p = normalize(physical, selected);
+                Action a = expect(e.step(p, -1, T), TAP);
+                check(
+                        Math.abs(selected.px(a.x) - layout.px(337.5f / WIDTH)) < w * .006
+                                && Math.abs(selected.py(a.y) - layout.py(224f / HEIGHT)) < h * .009,
+                        "Matched button maps back to display");
+                for (boolean shifted : new boolean[] {false, true}) {
+                    RunEngine detector = fresh();
+                    expect(detector.step(p, -1, T), TAP);
+                    BufferedImage field =
+                            draw(
+                                    shifted ? offsetPlay : play,
+                                    w,
+                                    h,
+                                    layout.x,
+                                    layout.y,
+                                    layout.w,
+                                    layout.h);
+                    GameLayout arenaLayout =
+                            GameLayout.select(
+                                    screen.variants(),
+                                    candidate -> detector.layoutScore(normalize(field, candidate)));
+                    check(arenaLayout != null, "Locate the arena at " + w + " by " + h);
+                    int[] normalized = normalize(field, arenaLayout);
+                    Action countdown = expect(detector.step(normalized, -1, T + 2000), WAIT);
+                    check(
+                            detector.state == State.COUNTDOWN && countdown.ms == 3000,
+                            "Recognize arena after calibration");
+                    GameLayout corrected = detector.hudLayout(arenaLayout, normalized);
+                    check(
+                            Math.abs(
+                                                    corrected.px(.5f)
+                                                            - layout.px(
+                                                                    .5f
+                                                                            - (shifted
+                                                                                    ? 1f / WIDTH
+                                                                                    : 0)))
+                                            < .01 * w
+                                    && Math.abs(
+                                                    corrected.py(.21f)
+                                                            - layout.py(
+                                                                    .21f
+                                                                            - (shifted
+                                                                                    ? 6f / HEIGHT
+                                                                                    : 0)))
+                                            < .008 * h,
+                            "HUD stays aligned at " + w + " by " + h + " shifted " + shifted);
+                    check(
+                            detector.hudLayout(arenaLayout, frame(-1)) == arenaLayout,
+                            "No shift on missing button");
+                }
+            }
+        }
+        check(fresh().layoutScore(frame(-1)) < .70, "No calibration on blank screen");
+    }
+
     public static void main(String[] args) throws Exception {
         start = asset("start");
         menu = asset("menu");
@@ -748,6 +1017,8 @@ public final class RunEngineChecks {
         telemetry();
         transitions();
         scoreReading();
+        adaptiveRoutes();
+        layouts();
         System.out.println(
                 "Passed "
                         + assertions

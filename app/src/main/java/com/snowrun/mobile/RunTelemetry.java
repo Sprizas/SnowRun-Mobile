@@ -19,7 +19,8 @@ final class RunTelemetry {
     private long earliest, latest;
     private long start, clockAt, deadline, scoreAt, paceAt, paceBase;
     private long lastScore, zeroScore, zeroAt, lastVisible;
-    private int clock;
+    private int clock, runOfGains;
+    private long gainedAt, bonusAt;
     private double pace, peakPace;
     private boolean done, slow, settled;
     private int samples;
@@ -30,6 +31,8 @@ final class RunTelemetry {
         deadline = now + 100_000;
         clockAt = scoreAt = paceAt = zeroAt = -1;
         clock = -1;
+        gainedAt = bonusAt = -10000;
+        runOfGains = 0;
         lastScore = zeroScore = paceBase = -1;
         pace = peakPace = 0;
         samples = 0;
@@ -44,6 +47,7 @@ final class RunTelemetry {
             long predicted = clockAt < 0 ? 90_000 - (now - start) : clock * 1000L - (now - clockAt);
             long delta = seconds * 1000L - predicted;
             if (delta >= -2400 && delta <= 16_500 && (seconds != 0 || now - start >= 87_000)) {
+                if (clockAt >= 0 && seconds > clock && delta >= 2800) bonusAt = now;
                 clock = seconds;
                 clockAt = now;
                 deadline = Math.max(deadline, now + seconds * 1000L + 10_000);
@@ -87,6 +91,8 @@ final class RunTelemetry {
         }
         if (points < lastScore && now - scoreAt <= 2200) return;
         if (scoreExpired(now) || points < lastScore) {
+            gainedAt = -10000;
+            runOfGains = 0;
             paceAt = now;
             paceBase = points;
             samples = 1;
@@ -100,12 +106,32 @@ final class RunTelemetry {
             paceAt = now;
             samples = 1;
         }
+        if (points > lastScore && !scoreExpired(now)) {
+            runOfGains = now - gainedAt <= 1750 ? runOfGains + 1 : 1;
+            gainedAt = now;
+        }
         lastScore = points;
         scoreAt = now;
     }
 
     private boolean scoreExpired(long now) {
         return scoreAt < 0 || now - scoreAt > 2200;
+    }
+
+    boolean chain(long now) {
+        return runOfGains >= 2 && now - gainedAt <= 1450;
+    }
+
+    boolean gain(long now) {
+        return gainedAt == now;
+    }
+
+    boolean bonus(long now) {
+        return bonusAt == now;
+    }
+
+    boolean weakPace(long now) {
+        return slow(now) || earning(now) && peakPace > 0 && pace < peakPace * .22;
     }
 
     boolean slow(long now) {
@@ -143,7 +169,9 @@ final class RunTelemetry {
         // Retain most of the final 0:00 animation without missing the
         // departure of the score. The last clock transition bounds its age.
         long lag = now - estimatedZero();
-        return Math.max(350, Math.min(530, 655 - lag));
+        // Include the next capture and processing time in the scheduling budget.
+        // Tighten the estimate when zero arrives earlier than predicted.
+        return Math.max(300, Math.min(550, 574 - Math.max(0, lag)));
     }
 
     long strokeDuration(long now) {
