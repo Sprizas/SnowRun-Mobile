@@ -1,6 +1,6 @@
 package com.snowrun.mobile;
 
-/** Short, per-run evidence windows for Hybrid 0.20. Missing readings never count as zero. */
+/** Short, per-run evidence windows for Hybrid. Missing readings never count as zero. */
 final class HybridProgress {
     private static final long PAIR_MS = 2400, WINDOW_MS = 4200;
     private static final int CAP = 12;

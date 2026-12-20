@@ -21,6 +21,8 @@ final class AdaptivePlan {
     private float redirect;
     boolean chain, poor;
     private double motionScale;
+    private long walked;
+    private int wallSide, wallFrames;
     private final RewardCues cues = new RewardCues();
 
     private final HybridProgress progress;
@@ -37,15 +39,18 @@ final class AdaptivePlan {
         Arrays.fill(until, 0);
         Arrays.fill(favoredUntil, 0);
         Arrays.fill(preference, 0);
+        Arrays.fill(penalties, 1);
         index = 0;
         comboUntil = redirectUntil = 0;
         lastBanner = lastRedirect = -5000;
         motionScale = 1;
+        walked = 0;
         forgetMotion();
     }
 
     void forgetMotion() {
         progress.reset();
+        wallSide = wallFrames = 0;
         protect = false;
         protectedUntil = 0;
         pendingType = PLAIN;
@@ -183,6 +188,10 @@ final class AdaptivePlan {
     // in perspective and cannot earn credit twice for a fragmented pickup.
     Target choose(Scene s, long[] blocked, long now, long elapsed, float heading) {
         int steps = horizon(elapsed);
+        // Walking time never rewinds on a bonus. A hidden label alone cannot
+        // prolong the launch policy indefinitely.
+        boolean launching = walked < 2600 && s.growth < .24 && steps >= 4;
+        double areaWeight = steps < 4 ? 0 : Math.min(1, Math.max(0, (.58 - s.growth) / .32));
         for (int i = 0; i < s.n; i++) {
             Candidate a = s.items[i];
             int l = a.lane;
@@ -201,6 +210,8 @@ final class AdaptivePlan {
                 else if (a.base >= 110 && a.relativeSize < .56) gain *= 1 + .26 * fit;
             }
             if (chain && a.base >= 123) gain *= 1.24;
+            // "GO!" and the pets message sit in front of the player at spawn.
+            if (launching && Math.abs(a.x - WIDTH / 2) < 110 && a.base <= 134) gain *= .38;
             reward[i] = future[0][i] = gain;
             cells[0][i] = a.cell;
         }
@@ -245,8 +256,16 @@ final class AdaptivePlan {
                 cost += s.risk[l];
             double value = future[steps - 1][i] * (.54 + .46 * near) / (1 + cost);
             if (steps <= 2) value *= near / (1 + .85 * Math.abs(steer));
+            if (areaWeight > 0) {
+                double area = corridor(s, a);
+                // One bright, close pickup should not outweigh the entire
+                // opening. Keep the winning bearing on a real pickup.
+                value =
+                        value * (1 - .52 * areaWeight)
+                                + areaWeight * area * (launching ? 3.2 : 1.9) / (1 + cost * .65);
+            }
 
-            if (steps > 1 && (poor || s.growth < .55 || !chain))
+            if (steps > 1 && !launching && (poor || s.growth < .55 || !chain))
                 value *= cluster(s, a, cells[steps - 1][i]);
             if (protect && Math.abs(steer - heading) > .52) value *= .55;
             if (poor && a.base >= 125) value *= 1.28;
@@ -260,6 +279,27 @@ final class AdaptivePlan {
             }
         }
         return t.score > 0 ? t : null;
+    }
+
+    // Look past the first short chain to a corridor of separate small
+    // pickups. Count a grid cell once, even when a ribbon splits into many
+    // color components. Do not count a cluster across a closed lane.
+    private double corridor(Scene s, Candidate first) {
+        long seen = 0;
+        double area = 0;
+        for (int j = 0; j < s.n; j++) {
+            Candidate c = s.items[j];
+            if (reward[j] < 1
+                    || c.relativeSize > .85
+                    || (seen & c.cell) != 0
+                    || Math.abs(c.lane - first.lane) > 1) continue;
+            int dx = Math.abs(c.x - first.x);
+            if (dx > 92) continue;
+            seen |= c.cell;
+            double near = Math.max(.45, Math.min(1, (c.base - 47) / 85.0));
+            area += near * (1 - dx / 172.0) * Math.min(1, reward[j] / 3.0);
+        }
+        return area;
     }
 
     // The depth search skips side-by-side pickups. Reward up to three
@@ -287,8 +327,14 @@ final class AdaptivePlan {
             long now,
             long elapsed,
             long limit) {
-        if (elapsed >= 85400) redirectUntil = 0;
-        if (poor && elapsed < 85400 && now - lastRedirect >= 2650) {
+        // A flank full of pale ice is useful for orientation. Only steer
+        // away aggressively after repeated evidence and a weak scoring window.
+        if (s.guide.edge == 0 || s.guide.edge != wallSide) wallFrames = 0;
+        wallSide = s.guide.edge;
+        if (wallSide != 0) wallFrames++;
+        boolean boundary = wallFrames >= 2 && s.guide.nearWall >= .60 && poor;
+        if (elapsed >= 85400 || boundary) redirectUntil = 0;
+        if (poor && !boundary && elapsed < 85400 && now - lastRedirect >= 2650) {
             lastRedirect = now;
             redirectUntil = now + 1150;
             redirect = t != null && Math.abs(t.direction) > .21 ? t.direction : .59f * openSide;
@@ -303,16 +349,22 @@ final class AdaptivePlan {
         long distinct = 0;
         for (int i = 0; i < s.n; i++) distinct |= s.items[i].cell;
         double density = Math.min(1, Long.bitCount(distinct) / 12.0);
-        return circle.adaptive(
-                s.growth,
-                aim,
-                confidence,
-                chain,
-                change,
-                elapsed >= 85400,
-                limit,
-                density,
-                motionScale,
-                protect);
+        CirclePlan.Leg leg =
+                circle.adaptive(
+                        s,
+                        walked,
+                        openSide,
+                        boundary,
+                        aim,
+                        confidence,
+                        chain,
+                        change,
+                        elapsed >= 85400,
+                        limit,
+                        density,
+                        motionScale,
+                        protect);
+        walked += leg.ms;
+        return leg;
     }
 }

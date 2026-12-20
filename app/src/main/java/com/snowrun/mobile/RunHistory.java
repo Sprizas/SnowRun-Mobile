@@ -95,7 +95,7 @@ final class RunHistory {
         run(
                 db -> {
                     ContentValues row = new ContentValues();
-                    row.put("mode", result.mode.name());
+                    row.put("mode", result.mode.scoreKey());
                     row.put("ended", ended);
                     row.put("elapsed", result.durationMs);
                     row.put("source", result.atZero ? "clock" : "estimate");

@@ -19,9 +19,9 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run V0.22. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run V0.23. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
-    private static final float JOY_X = .214f, JOY_Y = .72f, JOY_RADIUS = .072f;
+    private static final float JOY_X = .214f, JOY_Y = .72f;
     private final Handler h = new Handler(Looper.getMainLooper());
     private WindowManager wm;
     private Button overlay;
@@ -144,7 +144,7 @@ public class MacroService extends AccessibilityService {
     }
 
     private String startLabel() {
-        return "START 0.22 • " + selectedMode(prefs).label;
+        return "START 0.23 • " + selectedMode(prefs).label;
     }
 
     private Frames frames;
@@ -549,7 +549,10 @@ public class MacroService extends AccessibilityService {
                         sizeBitmap.getPixels(hud, 0, OCR_W, 0, 0, OCR_W, OCR_H);
                         size = reader.read(hud, engine.allowLargeLabel());
                     }
-                    score = labels.score(input, seconds == 0 && engine.mode == Mode.HYBRID_020);
+                    score =
+                            engine.mode.adaptive()
+                                    ? labels.hybridScore(input, seconds)
+                                    : labels.score(input);
                 }
             }
             State before = engine.state;
@@ -594,19 +597,22 @@ public class MacroService extends AccessibilityService {
             dx /= len;
             dy /= len;
         }
+        boolean longPull = frames.engine.mode.adaptive() && frames.engine.state == State.RUN;
         float x = frames.screen.px(JOY_X),
                 y = frames.screen.py(JOY_Y),
-                r = JOY_RADIUS * frames.screen.h,
+                r = stickRadius(frames.screen, longPull),
                 ex = x + dx * r,
                 ey = y + dy * r;
         p.moveTo(x, y);
         p.lineTo(ex, ey);
         // Bound each stroke so STOP never leaves a finger held down.
         float distance = (float) Math.hypot(ex - x, ey - y);
-        final int ramp = 90;
+        final int ramp = longPull ? 70 : 90;
         if (distance > 0 && ms > ramp) {
             float ux = (ex - x) / distance, uy = (ey - y) / distance;
-            float wiggle = Math.max(1f, Math.min(4f, distance * .06f)),
+            // Android samples paths by length. Scale the hold segment with travel
+            // so the 512-segment cap cannot consume the full-deflection hold.
+            float wiggle = longPull ? distance * .04f : Math.max(1f, Math.min(4f, distance * .06f)),
                     remaining = distance * (ms - ramp) / ramp,
                     pos = 0;
             boolean inward = true;
@@ -627,7 +633,10 @@ public class MacroService extends AccessibilityService {
             camera.moveTo(frames.screen.px(.66f), frames.screen.py(.59f));
             camera.lineTo(frames.screen.px(cameraEnd(drag)), frames.screen.py(.59f));
             long start = 45;
-            long length = Math.min(ms - start - 15, Math.abs(yaw) > .12 ? ms - 90 : 250);
+            long length =
+                    longPull
+                            ? ms - start - 30
+                            : Math.min(ms - start - 15, Math.abs(yaw) > .12 ? ms - 90 : 250);
             if (length > 0)
                 gesture.addStroke(new GestureDescription.StrokeDescription(camera, start, length));
         }
@@ -773,7 +782,7 @@ final class RunEngine {
     enum Mode {
         SMART("Smart"),
         CIRCLE("Circle"),
-        // Preserve the published key for preferences and scores.
+        // Preserve the published selection and tuning keys across releases.
         HYBRID_020("Hybrid");
 
         boolean adaptive() {
@@ -803,11 +812,23 @@ final class RunEngine {
             return changes;
         }
 
+        // Keep comparisons between planners independent, with no rewrite
+        // of existing SQLite rows or the selected mode in preferences.
+        String scoreKey() {
+            return adaptive() ? "HYBRID_023" : name();
+        }
+
+        static boolean archivedScore(String id) {
+            return retired(id) || HYBRID_020.name().equals(id);
+        }
+
         // Never apply selection migration to score history.
         static String scoreLabel(String id) {
             if ("HYBRID".equals(id)) return "Hybrid 0.18 (archived)";
             if ("ADAPTIVE".equals(id)) return "Hybrid 0.19 (archived)";
-            for (Mode mode : values()) if (mode.name().equals(id)) return mode.label;
+            if (HYBRID_020.name().equals(id)) return "Hybrid 0.20–0.22 (archived)";
+            if (HYBRID_020.scoreKey().equals(id)) return "Hybrid 0.23";
+            for (Mode mode : values()) if (mode.scoreKey().equals(id)) return mode.label;
             return "Unknown mode";
         }
 
@@ -830,6 +851,11 @@ final class RunEngine {
             for (Mode m : values()) if (m.name().equals(s)) return m;
             return SMART;
         }
+    }
+
+    static float stickRadius(GameLayout screen, boolean longPull) {
+        // Leave space for system edges even on a narrow landscape viewport.
+        return longPull ? Math.min(screen.h * .24f, screen.w * .18f) : screen.h * .072f;
     }
 
     static float cameraEnd(float drag) {
@@ -1113,7 +1139,8 @@ final class RunEngine {
         switch (state) {
             case APPROACH:
                 if (inRun) {
-                    if (!returned || seconds != 90) return stop("Already in arena");
+                    if (!returned || !RunTelemetry.startingClock(seconds))
+                        return stop("Already in arena");
                     change(State.COUNTDOWN, now);
                     return delay(COUNTDOWN);
                 }
@@ -1143,7 +1170,9 @@ final class RunEngine {
             case COUNTDOWN:
                 if (age < COUNTDOWN) return delay(COUNTDOWN - age);
                 if (!inRun) return age > 6000 ? stop("Lost arena") : delay(360);
-                if (age < 4300 && (seconds == 90 || seconds < 0) && counting(px)) return delay(360);
+                if (age < 4300
+                        && (RunTelemetry.startingClock(seconds) || seconds < 0)
+                        && counting(px)) return delay(360);
                 change(State.RUN, now);
                 telemetry.reset(now);
                 circle.reset();
@@ -1185,12 +1214,12 @@ final class RunEngine {
                 // without resetting its clock or replaying the entrance.
                 if (inRun) {
                     // A transition can fall between screenshots. A completed
-                    // run, a reward screen and a fresh 1:30 distinguish a new
+                    // run, a reward screen and a fresh starting clock distinguish a new
                     // arena from reacquiring a briefly hidden End Run button.
                     if (state == State.REWARDS
                             && rewardsSeen
                             && (telemetry.atZero() || (telemetry.playedFullRun() && size == 0))
-                            && seconds == 90) {
+                            && RunTelemetry.startingClock(seconds)) {
                         completeRun();
                         change(State.COUNTDOWN, now);
                         return delay(COUNTDOWN);
@@ -1242,8 +1271,13 @@ final class RunEngine {
         }
         long elapsed = telemetry.routeTime(now);
         Action a = navigate(px, now, elapsed);
-        if (telemetry.finalSeconds(now) && a.kind == Kind.MOVE && a.y < 0)
-            return new Action(a.kind, a.x, a.y, telemetry.strokeDuration(now), a.reason, a.yaw);
+        if (telemetry.finalSeconds(now) && a.kind == Kind.MOVE && a.y < 0) {
+            long ms = telemetry.strokeDuration(now);
+            // Preserve the arc's angular speed when fitting the last forward
+            // strokes to the clock. Escape gestures have their own turn angle.
+            float yaw = adaptive != null && a.y == -1 ? a.yaw * ms / a.ms : a.yaw;
+            return new Action(a.kind, a.x, a.y, ms, a.reason, yaw);
+        }
         return a;
     }
 
@@ -1505,6 +1539,8 @@ final class RunEngine {
         final int[] count = new int[LANES], farCount = new int[LANES];
         final Candidate[] items = new Candidate[LANES * PER_LANE];
         final Target best = new Target();
+        final ArenaGuide guide = new ArenaGuide();
+        int confirmedCm;
         double growth, ahead;
         int snowman;
         int n;
@@ -1515,6 +1551,8 @@ final class RunEngine {
 
         void reset(double growth) {
             this.growth = growth;
+            confirmedCm = -1;
+            guide.clear();
             snowman = 0;
             Arrays.fill(risk, 0);
             Arrays.fill(loot, 0);
@@ -2249,7 +2287,11 @@ final class RunEngine {
         if (adaptive != null && measuredSize > 1000)
             capacity += .65 * (1 - Math.exp(-(measuredSize - 1000) / 1000.0));
         s.reset(growth);
-        if (progress != null) s.snowman = RewardCues.snowman(p);
+        if (progress != null) {
+            s.snowman = RewardCues.snowman(p);
+            s.confirmedCm = measuredSize;
+            s.guide.read(p);
+        }
         projectBall(growth);
         Arrays.fill(mask, (byte) 0);
         Arrays.fill(oversize, false);
@@ -2336,10 +2378,10 @@ final class RunEngine {
             if (i > 0) s.risk[i - 1] = Math.max(s.risk[i - 1], margin);
             if (i + 1 < LANES) s.risk[i + 1] = Math.max(s.risk[i + 1], margin);
         }
-        // The original scan starts just below the timer. At large sizes the
-        // ball occupies much of this band, so also look ahead above the HUD.
+        // Include the distant flanks alongside the timer during Hybrid's
+        // opening. At larger sizes look above the HUD in every mode.
         // Leave an empty border for the flood fill and exclude the pet row.
-        int topRow = growth >= .32 ? 13 : 44;
+        int topRow = growth >= .32 ? 13 : adaptive != null ? 34 : 44;
         for (int gy = topRow; gy <= 94; gy++)
             for (int gx = 19; gx < GRID_W - 19; gx++) {
                 int x = gx * 2, y = gy * 2;

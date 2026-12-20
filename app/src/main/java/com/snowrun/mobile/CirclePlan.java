@@ -20,6 +20,7 @@ final class CirclePlan {
 
     void reset() {
         ring = radius;
+        orbitSide = cueSide = cueFrames = 0;
         lastAim = 0;
         inward = Math.round((1 - radius) * 4500) + 500;
         entry = 1350; // 5 x 150 ms right pulses with four 150 ms gaps
@@ -49,27 +50,30 @@ final class CirclePlan {
         // A deflection invalidates the original spawn-relative approach.
         inward = entry = 0;
         side = direction;
+        if (orbitSide != 0) orbitSide = direction;
+        cueFrames = 0;
+        lastAim = 0;
         untilNudge = 850;
         steer = lane;
         return new Leg(
                 lane, drag(direction * (reverse ? 46 : 32)), Math.min(limit, reverse ? 420 : 520));
     }
 
-    // Hybrid can steer during the same entry that Circle takes straight ahead.
-    private Leg approach(float aim, long limit) {
+    // Only Circle uses the timed inward walk and quarter turn.
+    private Leg approach(long limit) {
         if (inward > 0) {
             long parts = (inward + 999) / 1000;
             long ms = Math.min(limit, (inward + parts - 1) / parts);
             inward -= ms;
-            return new Leg(aim * .32f, 0, ms);
+            return new Leg(0, 0, ms);
         }
         long ms = Math.min(limit, Math.min(675, entry));
         entry -= ms;
-        return new Leg(aim * .28f, drag(90.0 * ms / 1350), ms);
+        return new Leg(0, drag(90.0 * ms / 1350), ms);
     }
 
     Leg next(double growth, boolean nearEnd, long limit) {
-        if (inward > 0 || entry > 0) return approach(0, limit);
+        if (inward > 0 || entry > 0) return approach(limit);
         double lap = 2 * Math.PI * 4500 * radius * (1 + .115 * growth);
         long period = Math.round(lap / 12);
         long ms = Math.min(limit, Math.round(period / 2.0));
@@ -82,13 +86,30 @@ final class CirclePlan {
         return new Leg(0, yaw, ms);
     }
 
-    // The opening remains calibrated to the user's radius and sensitivity.
-    // Once tangent, smooth the radius and let strong chains suppress routine yaw.
     private double ring;
     private float lastAim;
+    private int orbitSide, cueSide, cueFrames;
+
+    // A visible fountain belongs inside the arc and an ice face outside.
+    // Keep a consistent direction through occlusion. Require more evidence
+    // to reverse than to establish the first orbit.
+    private void orient(ArenaGuide guide, int openSide, boolean protect) {
+        int cue = guide.fountain != 0 ? guide.fountain : -guide.edge;
+        if (cue != cueSide || cue == 0) cueFrames = 0;
+        cueSide = cue;
+        if (cue != 0) cueFrames++;
+        if (orbitSide == 0) {
+            orbitSide = cue != 0 ? cue : openSide;
+        } else if (cueFrames >= (guide.fountain != 0 ? 2 : 3) && (!protect || cueFrames >= 4)) {
+            orbitSide = cue;
+        }
+    }
 
     Leg adaptive(
-            double growth,
+            RunEngine.Scene s,
+            long walked,
+            int openSide,
+            boolean boundary,
             float target,
             double confidence,
             boolean chain,
@@ -98,55 +119,72 @@ final class CirclePlan {
             double density,
             double motionScale,
             boolean protect) {
-        if (inward > 0 || entry > 0) return approach(target * (float) confidence, limit);
-        double desiredRing = radius + .11 * growth + .10 * (.5 - density) + (change ? .055 : 0);
-        ring = ring * .64 + .36 * Math.min(.94, Math.max(.46, desiredRing));
-        long period = Math.round(2 * Math.PI * 4500 * ring / (12 * motionScale));
-        float aim = (float) (target * confidence * (finish ? 1 : .92));
+        // Use the last confirmed label even when a banner, or MAX, hides it.
+        // Never start circling merely because the clock has advanced.
+        double sweep = Math.max(0, Math.min(1, (s.confirmedCm - 475) / 425.0));
+        boolean launch = walked < 2600 && !finish && sweep == 0;
+        if (boundary) {
+            orbitSide = -s.guide.edge;
+            cueFrames = 0;
+            steer = .55f * orbitSide;
+            lastAim = 0;
+            long ms = Math.min(610, limit);
+            return new Leg(steer, drag(orbitSide * 31 * ms / 610.0), ms);
+        }
+
+        // Follow a real pickup bearing from the first stroke. Let the stick
+        // lead an isolated correction before rotating the view behind it.
+        float aim = (float) (target * confidence);
         if (protect && confidence < .5) aim = .80f * steer;
-        float blend = change ? .15f : protect ? .72f : chain ? .55f : .30f;
-        steer = steer * blend + aim * (1 - blend);
-        if (Math.abs(steer) < .065) steer = 0;
+        float inertia = walked == 0 ? 0 : change ? .14f : protect ? .68f : chain ? .49f : .26f;
+        float intercept = steer * inertia + aim * (1 - inertia);
+        if (launch && lastAim * aim < -.12 && !change) intercept = steer * .4f;
+
+        // Once the ball covers a wide path, handle individual pickups with
+        // small lateral offsets. Keep the camera turning even through a combo.
+        double steerWeight = 1 - sweep * (change ? .59 : protect ? .92 : .80);
+        steer = (float) (intercept * steerWeight);
+        if (Math.abs(steer) < .055) steer = 0;
         long ms =
                 Math.min(
                         limit,
                         finish
                                 ? 480
-                                : change ? 640 : Math.abs(steer) > .57 ? 690 : chain ? 1000 : 905);
-        float yaw = 0;
+                                : change
+                                        ? 640
+                                        : launch
+                                                ? 680
+                                                : Math.abs(steer) > .57
+                                                        ? 690
+                                                        : chain || sweep >= .75 ? 1000 : 870);
+        double degrees = 0;
         untilNudge -= ms;
-        if (protect) untilNudge = Math.max(untilNudge, 450);
-        if (!finish && untilNudge <= 0) {
-            // Isolated demands can be met by the joystick alone. Confirm a persistent
-            // bearing before spending a second touch or changing the camera frame.
-            if (change) {
-                // Lead a diversion with the joystick. Turn the camera only on
-                // a persistent side bearing to avoid swinging past a new cluster.
-                if (Math.abs(steer) > .38 && lastAim * steer > .15) {
-                    yaw = drag(steer * 19 * motionScale);
-                    untilNudge = 1250;
-                }
-            } else if (Math.abs(steer) > (chain ? .60 : .49) && lastAim * steer > .22) {
-                yaw = drag(steer * (chain ? 12 : 21) * motionScale);
-                untilNudge = Math.max(1450, period);
-            } else if (confidence < .60 || untilNudge <= -period) {
-                // Even during a streak, keep a shallow orbit if there is no target.
-                // Don't turn against an active side detour.
-                if (steer * side >= -.2f) {
-                    yaw =
-                            drag(
-                                    side
-                                            * (chain
-                                                    ? 12
-                                                    : confidence >= .6
-                                                            ? 18
-                                                            : density > .65 ? 21 : 28)
-                                            * motionScale);
-                    untilNudge = period;
-                }
+        if (!finish && sweep < .75 && untilNudge <= 0) {
+            boolean persistent = confidence > .50 && aim * lastAim > .14 && Math.abs(steer) > .32;
+            if (launch && !change && walked == 0 && Math.abs(aim) > .40) {
+                degrees = aim * 28;
+            } else if (persistent) {
+                degrees = steer * (protect ? 15 : 26) * motionScale;
+            } else if (!change && !chain && confidence < .30 && walked > 1400) {
+                degrees = openSide * 20;
             }
+            if (degrees != 0) untilNudge = 1250;
+        }
+        if (sweep > 0) {
+            orient(s.guide, openSide, protect);
+            // The ring slider is the baseline. Open the arc in sparse fields
+            // and tighten it when a wall dominates the outside of the view.
+            double desired = radius + .10 * sweep + .07 * (.5 - density);
+            if (s.guide.edge == -orbitSide) desired -= .12 * s.guide.nearWall;
+            if (change) desired += target * orbitSide > 0 ? -.10 : .10;
+            ring += .38 * (Math.max(.43, Math.min(.94, desired)) - ring);
+            double lap = 2 * Math.PI * 4500 * ring;
+            // Command angular distance per walking millisecond. Shorter
+            // observation strokes should not tighten the path.
+            double arc = orbitSide * 360 * ms / lap;
+            degrees = degrees * (1 - sweep) + arc * sweep;
         }
         lastAim = aim;
-        return new Leg(steer, yaw, ms);
+        return new Leg(steer, drag(degrees), ms);
     }
 }

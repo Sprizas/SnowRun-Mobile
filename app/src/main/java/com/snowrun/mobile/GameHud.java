@@ -14,16 +14,17 @@ import java.util.Arrays;
 final class GameHud {
     static final int X = 410, Y = 100, W = 280, H = 44;
     private static final int SW = 176, SH = 32;
+    private static final int[] BRIGHT_LEVELS = {158, 170, 182, 188, 194, 200, 212, 224};
     private static final int[] LEVELS = {140, 118, 154, 168, 104, 181};
     private static final int[] NEIGHBORS = {-1, 1, -SW, SW};
 
     static final class Patterns {
         // Mean contrast-normalized 8x10 interiors for digits 0..9 and capital S.
         final float[][] glyph = new float[11][80];
-        // 48 x 18 yellow-pixel masks for displayed times 0:00 through 1:30.
-        final long[][] clock = new long[91][14];
+        // 48 x 18 yellow-pixel masks for displayed times 0:00 through 1:40.
+        final long[][] clock = new long[RunTelemetry.START_SECONDS + 1][14];
         final float[][] font = new float[11][];
-        final int[] ink = new int[91];
+        final int[] ink = new int[clock.length];
 
         Patterns(InputStream stream) throws IOException {
             try (BufferedReader in =
@@ -136,7 +137,7 @@ final class GameHud {
         // Blue gradients can merge with the outline in luminance. At the end
         // only, retry with blue-green contrast and require two agreeing parses.
         if (atZero) {
-            value = scoreAt(pixels, 0, true);
+            value = scoreAt(pixels, 0, Contrast.BLUE_GREEN);
             if (value >= 0) return value;
         }
         // The last score can still be visible as the entire HUD slides up.
@@ -146,30 +147,48 @@ final class GameHud {
         return -1;
     }
 
-    private long scoreAt(int[] pixels, int rise) {
-        return scoreAt(pixels, rise, false);
+    // A rainbow gradient can be too dark in luminance even while one
+    // channel is bright. Only retry missing reads. Keep prefix, spacing,
+    // full digit confidence and two matching thresholds mandatory.
+    long hybridScore(int[] pixels, int seconds) {
+        long value = score(pixels, seconds == 0);
+        if (value >= 0 || pixels.length != W * H) return value;
+        return scoreAt(pixels, 0, Contrast.BRIGHTEST);
     }
 
-    private long scoreAt(int[] pixels, int rise, boolean blue) {
+    private enum Contrast {
+        LUMA,
+        BLUE_GREEN,
+        BRIGHTEST
+    }
+
+    private long scoreAt(int[] pixels, int rise) {
+        return scoreAt(pixels, rise, Contrast.LUMA);
+    }
+
+    private long scoreAt(int[] pixels, int rise, Contrast contrast) {
         for (int y = 0; y < SH; y++)
             for (int x = 0; x < SW; x++) {
                 int c = pixels[Math.max(0, y + 6 - rise) * W + x];
+                int red = (c >> 16) & 255, green = (c >> 8) & 255, blue = c & 255;
                 gray[y * SW + x] =
-                        blue
-                                ? (((c >> 8) & 255) + (c & 255)) >> 1
-                                : (((c >> 16) & 255) + 2 * ((c >> 8) & 255) + (c & 255)) >> 2;
+                        switch (contrast) {
+                            case BLUE_GREEN -> (green + blue) >> 1;
+                            case BRIGHTEST -> Math.max(red, Math.max(green, blue));
+                            case LUMA -> (red + 2 * green + blue) >> 2;
+                        };
             }
         long found = -1;
         int votes = 0;
-        for (int threshold : LEVELS) {
+        for (int threshold : contrast == Contrast.BRIGHTEST ? BRIGHT_LEVELS : LEVELS) {
             components(threshold);
-            long value = parse();
+            long value = parse(contrast == Contrast.BRIGHTEST);
             if (value < 0) continue;
             if (found >= 0 && found != value) return -1;
             found = value;
             if (++votes == 2) return value;
         }
-        if (blue) return -1;
+        if (contrast != Contrast.LUMA) return -1;
         return found >= 0 ? found : color.read(pixels, rise, patterns.font);
     }
 
@@ -223,7 +242,7 @@ final class GameHud {
         }
     }
 
-    private long parse() {
+    private long parse(boolean checkPrefix) {
         // Anchor both ends. The prefix scales with the font. A star splitting
         // a number must not turn its suffix into a new score.
         for (int i = 0; i < count; i++) {
@@ -243,6 +262,11 @@ final class GameHud {
                 for (int k = i + 1; k < j; k++)
                     if (Math.abs(top[k] + height[k] - top[i] - h) <= 2 && width[k] >= 4) prefix++;
                 if (prefix < 3 || prefix > 4) continue;
+                // With a bright gradient, two prefix letters can disappear.
+                // A leading digit can then masquerade as the last letter. A
+                // full-height glyph already in the number area is ambiguous.
+                if (checkPrefix && left[j - 1] - left[i] >= 3.96 * h && height[j - 1] >= h - 1)
+                    continue;
                 // Validate the gap from the e to the first number.
                 int gap = left[j] - left[j - 1] - width[j - 1];
                 if (gap < 5 || gap > 10) continue;

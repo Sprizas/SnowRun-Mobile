@@ -2,6 +2,12 @@ package com.snowrun.mobile;
 
 /** One instance per engine. All time inputs are monotonic milliseconds. */
 final class RunTelemetry {
+    static final int START_SECONDS = 100;
+
+    static boolean startingClock(int seconds) {
+        return seconds == 90 || seconds == START_SECONDS;
+    }
+
     static final class Result {
         final RunEngine.Mode mode;
         final long score;
@@ -65,8 +71,13 @@ final class RunTelemetry {
         // A genuine time award raises the clock. Only changing, plausible
         // readings can renew the stale-HUD guard. A frozen display cannot.
         if (seconds == clock) correctionAt = -1;
-        if (seconds >= 0 && seconds <= 90 && seconds != clock) {
-            long predicted = clockAt < 0 ? 90_000 - (now - start) : clock * 1000L - (now - clockAt);
+        if (seconds >= 0 && seconds <= START_SECONDS && seconds != clock) {
+            // Support both starting clocks without treating the extra ten seconds
+            // of a 1:40 start as a pickup. The first read may come after GO.
+            long predicted =
+                    clockAt < 0
+                            ? (seconds > 90 ? START_SECONDS : 90) * 1000L - (now - start)
+                            : clock * 1000L - (now - clockAt);
             long delta = seconds * 1000L - predicted;
             // An OCR jump can look like extra time. Accept the longer clock
             // immediately, but allow a pair of earlier, descending ticks to
@@ -224,9 +235,16 @@ final class RunTelemetry {
             // Wait actions omit the 15 ms gesture callback gap. Aim for
             // the settled digits while the departing HUD is still visible.
             // Score stars often clear near the end of the animation.
-            // Moving points sometimes keep counting for more than half
-            // a second. Give them a longer interval than a stable score.
-            long target = zeroScore < 0 ? 575 : settled ? 530 : Math.max(lag + 520, 650);
+            // If recent ticks pin down zero to within one capture interval,
+            // aim relative to zero. Waiting another half second after a late
+            // first read can miss the whole settled score. With less evidence
+            // keep the longer delay for a still-changing counter.
+            long target =
+                    settled
+                            ? 530
+                            : zeroScore < 0
+                                    ? 575
+                                    : latest - earliest < 360 ? 550 : Math.max(lag + 520, 650);
             return Math.max(275, Math.min(590, target - Math.max(0, lag) - overhead + 15));
         }
         // Include the next capture and processing time in the scheduling budget.

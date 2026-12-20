@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
         TextView title = text("Snow Run Mobile", 28, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
-        TextView version = text("V0.22 • Experimental", 15, MUTED);
+        TextView version = text("V0.23 • Experimental", 15, MUTED);
         version.setGravity(Gravity.CENTER);
         layout.addView(version);
 
@@ -261,9 +261,8 @@ public class MainActivity extends Activity {
                                         "Walk inward and orbit the fountain with moving camera"
                                                 + " turns.";
                                 case HYBRID_020 ->
-                                        "Stay on routes that earn points quickly. Change direction"
-                                                + " when scoring slows, even if the ball keeps"
-                                                + " growing.";
+                                        "Start toward dense pickup groups. As the ball grows, "
+                                                + "circle the arena and adjust when scoring slows.";
                             });
                 });
         group.check(group.getChildAt(current.ordinal()).getId());
@@ -281,8 +280,13 @@ public class MainActivity extends Activity {
         tuning.addView(reverse);
         tuning.addView(
                 text(
-                        "Watch the first turn. Lower strength if it passes a quarter turn, or raise"
-                                + " it if it falls short. Reverse drag if it turns left.",
+                        mode.adaptive()
+                                ? "Watch the larger ball. If it keeps reaching the outside wall,"
+                                      + " increase turn strength slightly. Lower it if circles are"
+                                      + " too tight."
+                                : "Watch the first turn. Lower strength if it passes a quarter"
+                                      + " turn, or raise it if it falls short. Reverse drag if it"
+                                      + " turns left.",
                         14,
                         MUTED));
     }
@@ -333,10 +337,10 @@ public class MainActivity extends Activity {
                     if (isDestroyed() || isFinishing()) return;
                     results.removeAllViews();
                     for (Mode mode : Mode.values()) {
-                        RunHistory.Summary entry = stats.byMode.get(mode.name());
+                        RunHistory.Summary entry = stats.byMode.get(mode.scoreKey());
                         addScoreSummary(
                                 results,
-                                mode.label,
+                                Mode.scoreLabel(mode.scoreKey()),
                                 entry == null ? new RunHistory.Summary() : entry);
                     }
                     results.addView(
@@ -359,7 +363,7 @@ public class MainActivity extends Activity {
                     rows.setVisibility(View.GONE);
                     results.addView(rows);
                     for (var entry : stats.byMode.entrySet()) {
-                        if (Mode.retired(entry.getKey()))
+                        if (Mode.archivedScore(entry.getKey()))
                             addScoreSummary(
                                     rows, Mode.scoreLabel(entry.getKey()), entry.getValue());
                     }

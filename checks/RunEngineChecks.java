@@ -537,6 +537,15 @@ public final class RunEngineChecks {
                 new GameHud(
                         new GameHud.Patterns(
                                 new java.io.FileInputStream("app/src/main/assets/hud.txt")));
+        for (int seconds : new int[] {91, 96, 100})
+            check(
+                    reader.seconds(fixture("clock" + seconds)) == seconds,
+                    "Extended clock " + seconds);
+        int[] finalHud = fixture("final1906835");
+        long million = reader.score(finalHud, true);
+        check(
+                reader.seconds(finalHud) == 0 && million == 1906835,
+                "Seven digit final score got " + million);
         for (int score : new int[] {29447, 24512, 23205, 21112, 13132, 16584, 216584}) {
             int[] p = fixture((score > 200000 ? "synthetic" : "") + score);
             long read = reader.score(p);
@@ -616,8 +625,12 @@ public final class RunEngineChecks {
                 check(
                         a.ms > 0 && a.ms <= 1000 && a.y < 0 && Math.abs(a.yaw) <= .25,
                         "Bounded running gestures");
-                if (i == 2 || i == 3) check(a.yaw > 0, "Turn right while moving");
-                if (i == 4) check(a.yaw < 0, "Curve back left");
+                if (mode == Mode.CIRCLE) {
+                    if (i == 2 || i == 3) check(a.yaw > 0, "Turn right while moving");
+                    if (i == 4) check(a.yaw < 0, "Curve back left");
+                } else if (i == 2 || i == 3) {
+                    check(a.yaw <= 0, "No automatic right turn across an empty field");
+                }
                 check(
                         cameraEnd(a.yaw) >= .36f && cameraEnd(-a.yaw) <= .94f,
                         "Bounded camera endpoints");
@@ -737,7 +750,7 @@ public final class RunEngineChecks {
         expect(e.step(entrance(), -1, T + 105000), TAP);
         expect(e.step(run, -1, T + 105500), WAIT);
         Action a = expect(e.step(run, 0, 90, 0, T + 108500), MOVE);
-        check(a.yaw == 0 && a.ms == 925, "New run resets orbit");
+        check(a.yaw == 0 && a.ms == 680, "New Hybrid run resets the opening");
 
         // A star may cover 0:00. A dimmed lobby followed by a fresh empty
         // ball at 1:30 still starts a new countdown and saves an estimate.
@@ -764,7 +777,10 @@ public final class RunEngineChecks {
                 "Only Smart, Circle and the current Hybrid can run");
         for (Mode m : Mode.values()) {
             check(Mode.parse(m.name()) == m, "Retain the selected mode");
-            check(Mode.scoreLabel(m.name()).equals(m.label), "Current score labels");
+            check(
+                    Mode.scoreLabel(m.scoreKey()).startsWith(m.label)
+                            && !Mode.archivedScore(m.scoreKey()),
+                    "Current score labels");
         }
         for (String old : new String[] {"HYBRID", "ADAPTIVE"}) {
             check(Mode.parse(old) == Mode.HYBRID_020, "Upgrade a retired selection");
@@ -1105,6 +1121,162 @@ public final class RunEngineChecks {
         p.observe(T + 6400, 100, 63, 620, T + 3900);
         p.observe(T + 7350, 110, 67, 620, T + 3900);
         check(p.accepted, "Two recent consistent readings repair a stale anchor");
+    }
+
+    static void hybrid023() throws Exception {
+        Mode hybrid = Mode.HYBRID_020;
+        check(
+                Mode.archivedScore(hybrid.name())
+                        && Mode.scoreLabel(hybrid.name()).contains("0.20–0.22")
+                        && Mode.scoreLabel(hybrid.scoreKey()).equals("Hybrid 0.23")
+                        && Mode.parse(hybrid.name()) == hybrid,
+                "Preserve the tuning key and keep prior Hybrid statistics separate");
+        for (Mode other : new Mode[] {Mode.SMART, Mode.CIRCLE})
+            check(other.name().equals(other.scoreKey()), "Stable history key " + other);
+
+        RunTelemetry clock = new RunTelemetry(true);
+        clock.reset(T);
+        clock.update(T, 100, 0);
+        check(!clock.bonus(T), "A 100 s start is not a time award");
+        clock.update(T + 5000, 95, 250);
+        clock.update(T + 6000, 97, 500);
+        check(clock.bonus(T + 6000), "Read a +3 second pickup above 90");
+        clock.update(T + 101000, 2, 650000);
+        check(!clock.expired(T + 101000) && clock.finalSeconds(T + 101000), "Extended finish");
+        clock.update(T + 102000, 6, 710000);
+        check(
+                clock.bonus(T + 102000) && !clock.finalSeconds(T + 102000),
+                "Resume after +5 seconds");
+        clock.update(T + 108100, 0, 1100000);
+        check(clock.atZero(), "Final zero after extensions");
+        clock.reset(T);
+        clock.update(T, 100, 0);
+        clock.update(T + 111000, 100, 0);
+        check(clock.expired(T + 111000), "Frozen 1:40 has a deadline");
+
+        int[] countdown = arena(-1);
+        rect(countdown, 337, 93, 3, 14, 0xff111111);
+        RunEngine e = ready(hybrid);
+        expect(e.step(countdown, 0, 100, 0, T), WAIT);
+        rect(countdown, 331, 93, 14, 14, 0xff8af860);
+        expect(e.step(countdown, 0, 100, 0, T + 400), MOVE);
+
+        for (int w : new int[] {1281, 1536, 2048, 2712}) {
+            GameLayout screen = new GameLayout(0, 0, w, 1220);
+            float reach = stickRadius(screen, true);
+            check(
+                    reach > stickRadius(screen, false) * 2
+                            && reach < .214 * w
+                            && reach < .28 * 1220,
+                    "Full Hybrid pull within the viewport " + w);
+            check(
+                    Math.abs(stickRadius(screen, false) - 1220 * .072) < .001,
+                    "Original stick range");
+            check((1000 - 70) / 70.0 / .04 < 512, "One second hold fits the path budget");
+        }
+
+        for (int side : new int[] {-1, 1}) {
+            AdaptivePlan plan = new AdaptivePlan(new HybridProgress());
+            CirclePlan orbit = new CirclePlan(60, 80);
+            plan.reset();
+            orbit.reset();
+            Scene s = new Scene();
+            s.reset(0);
+            int center = WIDTH / 2;
+            s.offer(center - side * 104, 173, 9, AdaptivePlan.GIFT, .5);
+            // Several small objects in a different area, including two depth layers.
+            for (int offset : new int[] {122, 182, 208})
+                for (int y : new int[] {116, 147}) s.offer(center + side * offset, y, 4, 0, .32);
+            long[] blocked = new long[LANES];
+            Target route = plan.choose(s, blocked, T, 0, 0);
+            check(route.direction * side > .4, "Go toward denser opening " + side);
+            CirclePlan.Leg first = plan.next(orbit, s, route, -side, T, 0, 1000);
+            check(
+                    first.steer * side > .4 && first.yaw * side > 0 && first.ms <= 700,
+                    "Aim and walk together instead of forcing an entry direction");
+            for (int lane = 0; lane < LANES; lane++)
+                if ((lane - LANES / 2) * side > 0) blocked[lane] = T + 3000;
+            check(plan.choose(s, blocked, T, 0, 0).direction * side < 0, "Closed group cannot win");
+            Arrays.fill(blocked, 0L);
+            s.reset(0);
+            for (int i = 0; i < 9; i++) s.offer(center + side * 130, 144, 3, 0, .23);
+            s.offer(center - side * 130, 144, 5, 0, .3);
+            check(
+                    plan.choose(s, blocked, T, 0, 0).direction * side < 0,
+                    "Fragments cannot create density");
+
+            // Side landmarks outside the central ball and overlays.
+            int[] view = frame(-1);
+            rect(view, side < 0 ? 114 : 492, 110, 66, 50, 0xffcec8ca);
+            s.guide.read(view);
+            check(s.guide.fountain == side && s.guide.edge == 0, "Warm ring on correct flank");
+            s.guide.read(frame(-1));
+            check(s.guide.fountain == 0 && s.guide.edge == 0, "Clear stale cues");
+            rect(view, side < 0 ? 480 : 40, 70, 152, 102, 0xffe2f1f8);
+            s.guide.read(view);
+            check(s.guide.edge == -side && s.guide.nearWall > .7, "Pale cliff orientation");
+            plan.reset();
+            orbit.reset();
+            s.reset(1);
+            s.confirmedCm = 1200;
+            s.guide.fountain = side;
+            for (int k = 0; k < 12; k++) {
+                // Alternating side targets, brief occlusion and one wrong cue.
+                Target t = new Target();
+                t.direction = (k % 2 == 0 ? 1 : -1) * .86f;
+                t.score = 20;
+                if (k >= 2) s.guide.fountain = k == 4 ? -side : 0;
+                CirclePlan.Leg leg =
+                        orbit.adaptive(
+                                s,
+                                10000,
+                                -side,
+                                false,
+                                t.direction,
+                                1,
+                                true,
+                                false,
+                                k == 11,
+                                k % 2 == 0 ? 610 : 1000,
+                                .5,
+                                1,
+                                true);
+                check(
+                        leg.yaw * side > .01 && Math.abs(leg.steer) < .16,
+                        "Keep broad orbit through scoring and visual gaps");
+                check(leg.ms <= 1000 && Math.abs(leg.yaw) < .09, "Bounded, shallow camera turn");
+            }
+            s.guide.edge = -side;
+            s.guide.nearWall = .83;
+            plan.poor = true;
+            CirclePlan.Leg one = plan.next(orbit, s, null, side, T, 50000, 1000);
+            CirclePlan.Leg two = plan.next(orbit, s, null, side, T + 700, 50700, 1000);
+            check(
+                    Math.abs(one.steer) < .55 && two.steer * side >= .54 && two.yaw * side > .07,
+                    "Use repeated ice and stalled scoring together");
+            orbit.reset();
+            plan.reset();
+            s.reset(.85);
+            CirclePlan.Leg blank = plan.next(orbit, s, null, -side, T, 60000, 1000);
+            check(blank.yaw == 0, "No orbit solely from elapsed time or past runs");
+        }
+
+        GameHud hud =
+                new GameHud(
+                        new GameHud.Patterns(
+                                new java.io.FileInputStream("app/src/main/assets/hud.txt")));
+        for (int points : new int[] {209206, 1233105}) {
+            int[] strip = fixture("rainbow" + points);
+            check(
+                    hud.seconds(strip) == 0 && hud.hybridScore(strip, 0) == points,
+                    "Recover color score " + points);
+        }
+        check(
+                hud.hybridScore(fixture("scoreoccluded"), 0) < 0,
+                "Reject obscured digits on color retry");
+        long obscured = hud.hybridScore(fixture("prefix1674"), 75);
+        check(obscured < 0 || obscured == 1674, "Never log 1,674 as 674 on a broken prefix");
+        check(hud.hybridScore(new int[0], 0) < 0, "Bad color retry bounds");
     }
 
     static void hybrid020() throws Exception {
@@ -1475,6 +1647,7 @@ public final class RunEngineChecks {
         recordedGrowth();
         growthTracking();
         hybrid020();
+        hybrid023();
         layouts();
         recordedEntrance();
         System.out.println(
