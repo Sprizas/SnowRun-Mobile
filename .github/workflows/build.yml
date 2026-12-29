@@ -35,6 +35,7 @@ jobs:
             "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses < <(yes)
             "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platforms;android-35' 'build-tools;35.0.0'
           fi
+          bash checks/run.sh
           gradle --no-daemon assembleDebug
       - name: Verify built APK
         shell: bash

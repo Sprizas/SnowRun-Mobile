@@ -13,19 +13,24 @@ import android.os.*;
 import android.view.*;
 import android.view.accessibility.*;
 import android.widget.Button;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run V0.23. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run Mobile V0.24. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
     private static final float JOY_X = .214f, JOY_Y = .72f;
     private final Handler h = new Handler(Looper.getMainLooper());
     private WindowManager wm;
     private Button overlay;
     private SharedPreferences prefs;
+    private RocketSession rocket;
+    private TextView debugPanel;
+    private final Runnable exitAlarm = this::exitRocket;
+    private long scheduledExit = -1;
     public static final String OVERLAY_ENABLED = "overlay_enabled";
     // Display connection status in the activity without retaining a Service or Activity.
     // Both components run on the main thread in the same process.
@@ -47,8 +52,12 @@ public class MacroService extends AccessibilityService {
             (p, key) -> {
                 if (MainActivity.CONSENT.equals(key) && !hasConsent()) {
                     stop("Consent revoked");
+                    RocketSession.clearDebug();
                     removeOverlay();
                     disableSelf();
+                } else if (RocketSession.SELECTED.equals(key)) {
+                    stop("Macro changed");
+                    if (overlay != null) overlay.setText(startLabel());
                 } else if (OVERLAY_ENABLED.equals(key)) refreshOverlay();
                 else if (MODE_KEY.equals(key) && !active && overlay != null)
                     overlay.setText(startLabel());
@@ -105,7 +114,15 @@ public class MacroService extends AccessibilityService {
         }
     }
 
+    private boolean rocketSelected() {
+        return prefs != null && prefs.getBoolean(RocketSession.SELECTED, false);
+    }
+
     private boolean permitted() {
+        if (active && rocketSelected() != (rocket != null)) {
+            stop("Macro changed");
+            return false;
+        }
         if (!hasConsent()) {
             stop("Consent required");
             disableSelf();
@@ -144,7 +161,7 @@ public class MacroService extends AccessibilityService {
     }
 
     private String startLabel() {
-        return "START 0.23 • " + selectedMode(prefs).label;
+        return "START 0.24 • " + (rocketSelected() ? "Rocket Race" : selectedMode(prefs).label);
     }
 
     private Frames frames;
@@ -231,6 +248,21 @@ public class MacroService extends AccessibilityService {
         generation++;
         busy = false;
         errors = 0;
+        if (rocketSelected()) {
+            try {
+                frames =
+                        new Frames(
+                                new RocketVision(
+                                        this::load, prefs.getInt(RocketSession.DETECTION, 100)));
+                rocket = new RocketSession(this, prefs, SystemClock.elapsedRealtime());
+                if (rocket.debug) showDebugPanel();
+                showRocket();
+                schedule(60);
+            } catch (java.io.IOException | RuntimeException e) {
+                stop("Rocket setup failed");
+            }
+            return;
+        }
         Mode mode = selectedMode(prefs);
         frames =
                 new Frames(
@@ -253,12 +285,87 @@ public class MacroService extends AccessibilityService {
         active = false;
         generation++;
         busy = false;
+        h.removeCallbacks(exitAlarm);
+        scheduledExit = -1;
+        if (rocket != null) {
+            rocket.stop(SystemClock.elapsedRealtime());
+            rocket = null;
+        }
+        if (debugPanel != null) {
+            try {
+                wm.removeViewImmediate(debugPanel);
+            } catch (RuntimeException ignored) {
+            }
+            debugPanel = null;
+        }
         frames = null;
         displayedState = null;
         h.removeCallbacks(captureTask);
         h.removeCallbacks(alarm);
         callbacks.reset();
         if (overlay != null) overlay.setText("START • " + why);
+    }
+
+    private void showDebugPanel() {
+        TextView panel = new TextView(this);
+        panel.setTextColor(Color.WHITE);
+        panel.setTextSize(10);
+        panel.setBackgroundColor(0xB0101827);
+        panel.setPadding(10, 6, 10, 6);
+        WindowManager.LayoutParams p =
+                new WindowManager.LayoutParams(
+                        -2,
+                        -2,
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                        PixelFormat.TRANSLUCENT);
+        p.gravity = Gravity.TOP | Gravity.START;
+        try {
+            wm.addView(panel, p);
+            debugPanel = panel;
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void showRocket() {
+        if (overlay == null || rocket == null) return;
+        String label = "STOP • Rocket • " + rocket.engine.state.name().replace('_', ' ');
+        overlay.setText(label);
+        if (debugPanel != null)
+            debugPanel.setText(rocket.debugLabel(SystemClock.elapsedRealtime()));
+    }
+
+    private void armExit() {
+        long deadline = rocket.engine.deadline;
+        if (deadline == scheduledExit) return;
+        h.removeCallbacks(exitAlarm);
+        scheduledExit = deadline;
+        if (deadline >= 0)
+            h.postDelayed(exitAlarm, Math.max(0, deadline - SystemClock.elapsedRealtime()));
+    }
+
+    // Only the main looper can issue an action. A capture already in progress
+    // will check the deadline on delivery. Never supersede a gesture callback.
+    private void exitRocket() {
+        if (!active || rocket == null || !permitted() || scheduledExit != rocket.engine.deadline)
+            return;
+        long now = SystemClock.elapsedRealtime();
+        if (now < scheduledExit) {
+            h.postDelayed(exitAlarm, scheduledExit - now);
+            return;
+        }
+        if (busy || callbacks.outstanding()) return;
+        Action exit = rocket.engine.due(now);
+        if (exit == null) return;
+        h.removeCallbacks(captureTask);
+        rocket.alarm(now);
+        showRocket();
+        try {
+            executeAction(exit);
+        } catch (RuntimeException e) {
+            stop("Gesture error");
+        }
     }
 
     private void showState(State state) {
@@ -323,6 +430,11 @@ public class MacroService extends AccessibilityService {
             schedule(nextCapture - now);
             return;
         }
+        // Avoid starting another capture just before a fresh, authorized exit.
+        if (rocket != null && scheduledExit > now && scheduledExit - now < 115) {
+            schedule(scheduledExit - now + 1);
+            return;
+        }
         busy = true;
         nextCapture = now + 360;
         final int ticket = generation;
@@ -348,7 +460,8 @@ public class MacroService extends AccessibilityService {
                                 }
                                 Frames session = frames;
                                 ColorSpace space = s.getColorSpace();
-                                vision.execute(() -> analyzeFrame(session, buf, space, ticket));
+                                vision.execute(
+                                        () -> analyzeFrame(session, buf, space, ticket, now));
                                 submitted = true;
                             } catch (RuntimeException e) {
                                 captureFailed(ticket, "Capture error");
@@ -369,12 +482,37 @@ public class MacroService extends AccessibilityService {
 
     // A previous session may finish after STOP. Its private buffers and engine
     // are never used by a new session. No screenshots are stored on disk.
-    private void analyzeFrame(Frames session, HardwareBuffer buf, ColorSpace space, int ticket) {
+    private void analyzeFrame(
+            Frames session, HardwareBuffer buf, ColorSpace space, int ticket, long captured) {
         Bitmap hw = null, software = null;
         try {
             hw = Bitmap.wrapHardwareBuffer(buf, space);
             if (hw == null) throw new IllegalStateException("No bitmap");
             software = hw.copy(Bitmap.Config.ARGB_8888, false);
+            if (session.rocketVision != null) {
+                RocketVision.View view = session.readRocket(software);
+                h.post(
+                        () -> {
+                            if (!active || ticket != generation || !permitted() || rocket == null)
+                                return;
+                            busy = false;
+                            errors = 0;
+                            try {
+                                Action a =
+                                        rocket.step(
+                                                view,
+                                                session.scaled,
+                                                captured,
+                                                SystemClock.elapsedRealtime());
+                                armExit();
+                                showRocket();
+                                executeAction(a);
+                            } catch (RuntimeException e) {
+                                stop("Rocket control error");
+                            }
+                        });
+                return;
+            }
             Action action = session.analyze(software);
             State state = session.engine.state;
             RunTelemetry.Result result = session.engine.takeResult();
@@ -422,6 +560,7 @@ public class MacroService extends AccessibilityService {
 
     private static final class Frames {
         final RunEngine engine;
+        final RocketVision rocketVision;
         final int[][] pixels = {new int[WIDTH * HEIGHT], new int[WIDTH * HEIGHT]};
         final int[] hud = new int[OCR_W * OCR_H];
         final SizeReader reader = new SizeReader();
@@ -446,9 +585,32 @@ public class MacroService extends AccessibilityService {
         int next;
 
         Frames(RunEngine engine, GameHud.Patterns patterns, boolean reverse) {
+            rocketVision = null;
             labels = new GameHud(patterns);
             this.reverse = reverse;
             this.engine = engine;
+        }
+
+        Frames(RocketVision rocketVision) {
+            this.rocketVision = rocketVision;
+            labels = null;
+            engine = null;
+            reverse = false;
+        }
+
+        RocketVision.View readRocket(Bitmap source) {
+            int w = source.getWidth(), h = source.getHeight();
+            if (screen == null || width != w || height != h || misses >= 3) {
+                width = w;
+                height = h;
+                screen = ui = GameLayout.viewport(w, h, source::getPixel);
+                misses = 0;
+            }
+            render(source, screen, pixels[0]);
+            RocketVision.View v = rocketVision.read(pixels[0], .45f * screen.w / screen.h);
+            if (v.flight() || v.menu || v.rewards || v.lobby || v.yesX > 0) misses = 0;
+            else misses++;
+            return v;
         }
 
         private void render(Bitmap source, GameLayout layout, int[] p) {
@@ -593,21 +755,30 @@ public class MacroService extends AccessibilityService {
     private void joystick(float dx, float dy, long ms, float yaw) {
         Path p = new Path();
         float len = (float) Math.hypot(dx, dy);
-        if (len > 0) {
+        boolean flight = rocket != null;
+        if (len > 0 && !flight) {
             dx /= len;
             dy /= len;
         }
-        boolean longPull = frames.engine.mode.adaptive() && frames.engine.state == State.RUN;
-        float x = frames.screen.px(JOY_X),
-                y = frames.screen.py(JOY_Y),
-                r = stickRadius(frames.screen, longPull),
+        boolean longPull =
+                !flight && frames.engine.mode.adaptive() && frames.engine.state == State.RUN;
+        float x = frames.screen.px(flight ? rocket.engine.pilot.originX : JOY_X),
+                y = frames.screen.py(flight ? rocket.engine.pilot.originY : JOY_Y),
+                r =
+                        flight
+                                ? Math.min(
+                                        frames.screen.h * .155f * rocket.engine.pilot.scale,
+                                        Math.min(
+                                                x - frames.screen.x - 4,
+                                                frames.screen.y + frames.screen.h - y - 4))
+                                : stickRadius(frames.screen, longPull),
                 ex = x + dx * r,
                 ey = y + dy * r;
         p.moveTo(x, y);
         p.lineTo(ex, ey);
         // Bound each stroke so STOP never leaves a finger held down.
         float distance = (float) Math.hypot(ex - x, ey - y);
-        final int ramp = longPull ? 70 : 90;
+        final int ramp = flight ? 45 : longPull ? 70 : 90;
         if (distance > 0 && ms > ramp) {
             float ux = (ex - x) / distance, uy = (ey - y) / distance;
             // Android samples paths by length. Scale the hold segment with travel
@@ -665,7 +836,11 @@ public class MacroService extends AccessibilityService {
                             public void onCompleted(GestureDescription g) {
                                 if (received(id) && active && ticket == generation)
                                     schedule(
-                                            frames.engine.mode == Mode.SMART && ms > 360 ? 70 : 15);
+                                            rocket == null
+                                                            && frames.engine.mode == Mode.SMART
+                                                            && ms > 360
+                                                    ? 70
+                                                    : 15);
                             }
 
                             @Override
@@ -728,6 +903,10 @@ final class RunEngine {
         private long sequence, pending;
         private boolean gesture;
         private int missedGestures;
+
+        boolean outstanding() {
+            return pending != 0;
+        }
 
         long begin(boolean gesture) {
             this.gesture = gesture;
@@ -1307,7 +1486,7 @@ final class RunEngine {
         }
 
         // Bilinear sampling shared by Android and the desktop replay checks.
-        private Template scaled(int width, int height) {
+        Template scaled(int width, int height) {
             int[] scaled = new int[width * height];
             for (int y = 0; y < height; y++) {
                 float v = Math.max(0, (y + .5f) * h / height - .5f);

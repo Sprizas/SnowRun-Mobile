@@ -20,6 +20,7 @@ import android.view.accessibility.AccessibilityManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -65,6 +66,9 @@ public class MainActivity extends Activity {
     private boolean refreshing;
     private RunHistory history;
     private LinearLayout results;
+    private TextView raceStats;
+    private LinearLayout snowPane, rocketPane, snowStats, rocketStats;
+    private Button snowTab, rocketTab;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -93,10 +97,15 @@ public class MainActivity extends Activity {
         TextView title = text("Snow Run Mobile", 28, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
-        TextView version = text("V0.23 • Experimental", 15, MUTED);
+        TextView version = text("V0.24 • Experimental", 15, MUTED);
         version.setGravity(Gravity.CENTER);
         layout.addView(version);
 
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setPadding(0, dp(14), 0, 0);
+        layout.addView(tabs);
+        snowTab = tab(tabs, "Snow Run", false);
+        rocketTab = tab(tabs, "Rocket Race", true);
         heading(layout, "Macro controls");
         status = text("Checking Accessibility…", 16, MUTED);
         layout.addView(status);
@@ -125,15 +134,31 @@ public class MainActivity extends Activity {
                     refreshControls();
                 });
 
-        addModeControls(layout);
+        snowPane = panel(layout);
+        addModeControls(snowPane);
+        rocketPane = panel(layout);
+        addRocketControls(rocketPane);
         roblox = button(layout, "Open Roblox");
         roblox.setOnClickListener(v -> openRoblox());
 
         history = new RunHistory(this);
-        heading(layout, "Local scores");
+        snowStats = panel(layout);
+        heading(snowStats, "Local scores");
         results = new LinearLayout(this);
         results.setOrientation(LinearLayout.VERTICAL);
-        layout.addView(results);
+        snowStats.addView(results);
+        rocketStats = panel(layout);
+        heading(rocketStats, "Rocket Race statistics");
+        raceStats = text("", 16, Color.WHITE);
+        rocketStats.addView(raceStats);
+        rocketStats.addView(
+                text(
+                        "Rates include active time spent loading and restarting. Reward screens are"
+                            + " counted once. Individual item quantities vary.",
+                        14,
+                        MUTED));
+        button(rocketStats, "View flight diagnostics").setOnClickListener(v -> diagnostics());
+        showTab(prefs.getBoolean(RocketSession.SELECTED, false));
         review = button(layout, "Review or revoke consent");
         review.setOnClickListener(
                 v ->
@@ -148,6 +173,7 @@ public class MainActivity extends Activity {
                                                     .putBoolean(CONSENT, false)
                                                     .putBoolean(MacroService.OVERLAY_ENABLED, false)
                                                     .apply();
+                                            RocketSession.clearDebug();
                                             refreshControls();
                                             scroll.fullScroll(View.FOCUS_UP);
                                             // Allow verification of revocation even when the
@@ -160,6 +186,108 @@ public class MainActivity extends Activity {
         setContentView(scroll);
         scroll.requestApplyInsets();
         refreshControls();
+    }
+
+    private LinearLayout panel(android.view.ViewGroup layout) {
+        LinearLayout pane = new LinearLayout(this);
+        pane.setOrientation(LinearLayout.VERTICAL);
+        layout.addView(pane);
+        return pane;
+    }
+
+    private Button tab(LinearLayout parent, String name, boolean rocket) {
+        Button b = new Button(this);
+        b.setText(name);
+        b.setAllCaps(false);
+        b.setTextSize(16);
+        b.setOnClickListener(
+                v -> {
+                    prefs.edit().putBoolean(RocketSession.SELECTED, rocket).apply();
+                    showTab(rocket);
+                });
+        parent.addView(b, new LinearLayout.LayoutParams(0, dp(50), 1));
+        return b;
+    }
+
+    private void showTab(boolean rocket) {
+        snowPane.setVisibility(rocket ? View.GONE : View.VISIBLE);
+        snowStats.setVisibility(snowPane.getVisibility());
+        rocketPane.setVisibility(rocket ? View.VISIBLE : View.GONE);
+        rocketStats.setVisibility(rocketPane.getVisibility());
+        for (Button tab : new Button[] {snowTab, rocketTab}) {
+            boolean chosen = (tab == rocketTab) == rocket;
+            tab.setSelected(chosen);
+            tab.setBackgroundColor(chosen ? GREEN : Color.rgb(37, 49, 68));
+            tab.setTextColor(chosen ? BACKGROUND : Color.WHITE);
+        }
+        raceStats.setText(RocketSession.read(this).summary());
+    }
+
+    private void toggle(LinearLayout pane, String label, String key, boolean fallback) {
+        Switch sw = new Switch(this);
+        sw.setText(label);
+        sw.setTextColor(Color.WHITE);
+        sw.setTextSize(16);
+        sw.setMinHeight(dp(48));
+        sw.setChecked(prefs.getBoolean(key, fallback));
+        sw.setOnCheckedChangeListener(
+                (b, on) -> {
+                    prefs.edit().putBoolean(key, on).apply();
+                    if (!on && key.equals(RocketSession.DEBUG)) RocketSession.clearDebug();
+                });
+        pane.addView(sw);
+    }
+
+    private void addRocketControls(LinearLayout pane) {
+        heading(pane, "Rocket Race");
+        pane.addView(text("Target ×12     •     Exit delay 5 seconds", 17, GREEN));
+        pane.addView(
+                text(
+                        "Open the Rocket Race menu and tap START. The macro steers through rings,"
+                            + " confirms ×12 and ends the flight after five seconds.",
+                        15,
+                        MUTED));
+        toggle(pane, "Automatic restart", RocketSession.REPEAT, true);
+        slider(pane, "Steering sensitivity", RocketSession.STEERING, 60, 140, 100);
+        slider(pane, "Ring detection sensitivity", RocketSession.DETECTION, 60, 140, 100);
+        toggle(pane, "Debug overlay", RocketSession.DEBUG, false);
+        pane.addView(
+                text(
+                        "Debug keeps one annotated flight image and a short event log in memory."
+                            + " Turning it off clears them.",
+                        14,
+                        MUTED));
+    }
+
+    private void diagnostics() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = panel(scroll);
+        body.setPadding(dp(12), dp(8), dp(12), dp(10));
+        body.setBackgroundColor(BACKGROUND);
+        if (RocketSession.preview != null) {
+            ImageView image = new ImageView(this);
+            image.setAdjustViewBounds(true);
+            image.setImageBitmap(RocketSession.preview);
+            body.addView(image, new LinearLayout.LayoutParams(-1, -2));
+            body.addView(
+                    text(
+                            "Green rings • Red hazards • Yellow target and steering • Cyan bar",
+                            13,
+                            MUTED));
+        }
+        String log = RocketSession.log();
+        body.addView(
+                text(
+                        log.isEmpty()
+                                ? "Turn on Debug overlay and fly a race to see diagnostics."
+                                : log,
+                        13,
+                        Color.WHITE));
+        new AlertDialog.Builder(this)
+                .setTitle("Flight diagnostics")
+                .setView(scroll)
+                .setPositiveButton("Close", null)
+                .show();
     }
 
     private void addAccessSetup(LinearLayout layout, ScrollView scroll) {
@@ -216,6 +344,7 @@ public class MainActivity extends Activity {
         // Samsung may finish binding the service after returning to the app.
         status.postDelayed(recheck, 1000);
         if (history != null) refreshResults();
+        showTab(prefs.getBoolean(RocketSession.SELECTED, false));
     }
 
     @Override
@@ -285,8 +414,8 @@ public class MainActivity extends Activity {
                                       + " increase turn strength slightly. Lower it if circles are"
                                       + " too tight."
                                 : "Watch the first turn. Lower strength if it passes a quarter"
-                                      + " turn, or raise it if it falls short. Reverse drag if it"
-                                      + " turns left.",
+                                        + " turn, or raise it if it falls short. Reverse drag if it"
+                                        + " turns left.",
                         14,
                         MUTED));
     }

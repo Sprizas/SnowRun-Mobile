@@ -1,13 +1,13 @@
-# Snow Run Mobile V0.23
+# Snow Run Mobile V0.24
 
-An experimental native Android controller for Snowball Run. The objective is to maximize points across consecutive runs. No point threshold stops the controller. Snowball size helps estimate pickup eligibility.
+One native Android app controls two Roblox activities. **Snow Run** aims for points across consecutive runs. **Rocket Race** aims for successful ×12 reward cycles per hour. Switching tabs stops the old session, cancels any pending exit and requires another floating START. The two tabs share one Accessibility service, screen capture worker, gesture dispatcher and permission disclosure.
 
 ## On the phone
 
 1. Open Snow Run Mobile **before enabling Android Accessibility**. Read the disclosure and select **I understand and agree** only if you trust this build and accept screen access and touch control. Without consent the service disables itself.
 2. Tap **Open Accessibility settings**. On a Samsung Galaxy, open **Installed apps → Snow Run Mobile controls**. Use the top service switch and review Android’s confirmation. The shortcut is optional. Other devices may call the section **Downloaded apps**.
-3. Return to Snow Run. Check for **Accessibility connected**, turn on the floating macro and choose Smart, Circle or Hybrid. Smart is the default.
-4. Open Roblox in landscape. Stand near the Snow Run entrance and tap the floating START control. STOP ends the session. A finite touch already in progress may finish. Turning the macro off hides the overlay and keeps Accessibility enabled. Leaving Roblox, locking the phone or losing permission stops the session. A new START is required.
+3. Return to Snow Run. Check for **Accessibility connected**, turn on the floating macro and select a tab. Snow Run keeps your Smart, Circle or Hybrid settings. For Rocket Race, see the steps below.
+4. Open Roblox in landscape. For Snow Run, stand near the entrance and tap the floating START control. STOP ends the session. A finite touch already in progress may finish. Turning the macro off hides the overlay and keeps Accessibility enabled. Leaving Roblox, locking the phone or losing permission stops the session. A new START is required.
 5. **Show recent scores** displays the latest 20 results and any archived mode summaries. Tap a row to enter a correction. Uninstalling or clearing app data removes local history.
 6. To withdraw consent, use **Review or revoke consent**. The app turns off the floating macro and opens Android Accessibility settings so you can also check the system switch.
 
@@ -19,7 +19,36 @@ If the switch immediately turns off, check that the disclosure was accepted in S
 
 If Android explicitly reports a restricted setting or an administrator policy, follow the device’s guidance. Keep security protections enabled. The ordinary full-control prompt alone does not establish a policy block. For further diagnosis note the Android and One UI versions, what happens immediately after confirmation and the exact message in Snow Run.
 
-## Navigation modes
+## Rocket Race
+
+1. Select **Rocket Race** in the app. Use the existing Accessibility permission and floating control. Open Roblox in landscape with the English HUD and the standard touch joystick.
+2. Open the **Rocket Race** menu shown in the recording. Tap the floating **START**. The app checks both the menu title and the green **Start Race!** button. It waits during loading and the preflight countdown.
+3. Keep the game in the foreground. The controller checks the right-side progress bar and updates its joystick vector from each new image. The detected ring radius and displacement, recent movement and processing time guide corrections. It releases a lost target and predicts hazard movement. With low health or a confirmed ×12 it gives hazards extra clearance.
+4. The ×5, ×8 and ×12 stars are checked against the lime fill from the bottom of the bar. A printed label cannot arm the exit. At least two fresh, high-confidence observations spanning 200 ms must confirm ×12. **Target ×12** and **exit delay 5 seconds** are fixed. During that interval the controller prioritizes survival and stops chasing rings. The monotonic deadline requests End Race using a recent verified button. An obscured HUD or late Android callback can delay dispatch until a fresh frame is available.
+5. The app checks the **End Rocket Race?** title and the green **Yes** button after its own exit request. It watches the result and automatic reward reveal without tapping items. With **Automatic restart** on by default, it looks for the next menu. At the recorded spawn it can pull back briefly after the reward reveal, using the backpack, red pad and yellow firework as landmarks. It limits those attempts to avoid walking away. If the camera or spawn has changed, bring up the menu again.
+6. **STOP**, switching tabs, disabling the overlay or leaving Roblox cancels pending work. A stroke already sent to Android finishes on its own. Rocket flight strokes last at most 269 ms and the short lobby pull lasts 310 ms. No gesture is held indefinitely. With automatic restart off the session stops after the result and reward sequence.
+
+### Tuning and diagnostics
+
+Start both sensitivity sliders at 100%. Lower **Steering sensitivity** for overshoot or raise it for weak corrections. Raise **Ring detection sensitivity** for missed rings, or reduce it if clouds or stars attract steering. Changes apply on the next START. The slider cannot weaken the ×12 check or authorize button presses.
+
+**Debug overlay** shows phase, detected milestone, bar confidence, health, time to exit, selected ring coordinates in the 678 × 305 analysis image, hazard count, joystick vector, processed frames per second and completed ×12 cycles. **View flight diagnostics** shows up to 60 events and the latest annotated flight frame. This opt-in preview can include other visible screen content. It stays in process memory, is replaced on a new debug session and is cleared by disabling debug or revoking consent. No image is written to storage.
+
+### What the counters mean
+
+Rocket Race counters live in their own app-private preferences. Confirmed race endings count once, including early exits. Success requires a verified ×12 before the end. Manual STOP without a result is excluded from completed races. Success rate divides successes by completed races. Hourly rates use cumulative active time, including failed attempts, countdowns, rewards, recovery and restart time. Average flight to ×12 starts with the first observed flight after a start request. Average full cycle measures from a start request to the returning menu or a completed single-race session. Joining mid-flight skips the unavailable timing samples. A reward screen is counted once per race. Item quantities are not reliably visible, so the app reports reward screens per hour. Recovery attempts include retries and renewed searches after timeouts.
+
+### Offline Rocket Race verification
+
+The Android app needs no Python dependencies. On a development machine the optional replay uses PyAV (FFmpeg) and OpenCV, with JDK 17 and Android SDK 35. The crop below removes the black bands in the supplied 1280 × 720 replacement recording. Omit it for an uncropped landscape video. Set the interval to 0 for every original presentation timestamp.
+
+```sh
+bash checks/run.sh --rocket-replay reference.mp4 --crop 0 72 1280 576 --interval 360 > replay.csv
+```
+
+The replay uses the production Java detectors, state machine and pilot. The CSV records image timestamps, state, observations, actions, deadlines and simulated alarm dispatch times. A recorded flight cannot respond to a simulated touch. If the recording keeps flying after the computed deadline the controller may request a guarded retry. Live steering, physical tap latency, real rewards per hour, battery consumption and compatibility still need phone testing. The included fixture checks use cropped views from the replacement recording plus synthetic scenes for missing cases such as asteroids. The APK contains only the small matching templates.
+
+## Snow Run navigation modes
 
 | Mode | Movement | What to watch |
 | --- | --- | --- |
@@ -27,7 +56,7 @@ If Android explicitly reports a restricted setting or an administrator policy, f
 | Circle | Inward walk, gradual right turn, then repeated left camera movements while walking | The first turn should be about 90 degrees. Camera sensitivity and joystick settings affect the path. |
 | Hybrid | Heads for groups of pickups, then blends into broad circles as the ball grows | Check the first 30 seconds, turns during large awards, and the saved score at 0:00. |
 
-Hybrid 0.23 uses visible groups for the opening and points per second to adjust the route. It has no fixed opening turn. Fresh settings are **60% radius, 80% camera strength and reverse drag enabled**. The upgrade retains the existing tuning and scores. The current Hybrid average starts fresh. **Show recent scores** also shows the combined 0.20–0.22 summary, since those builds shared a history key. A previous 0.18 or 0.19 Hybrid selection moves to Hybrid. Only explicitly saved tuning values missing from the current profile are copied. Circle settings stay unchanged. Scores recorded by retired modes keep their original labels in history and are excluded from the three current summaries.
+Hybrid 0.23 uses visible groups for the opening and points per second to adjust the route. It has no fixed opening turn. Fresh settings are **60% radius, 80% camera strength and reverse drag enabled**. The upgrade retains the existing tuning and scores. V0.24 continues the 0.23 Hybrid average. **Show recent scores** also shows the combined 0.20–0.22 summary, since those builds shared a history key. A previous 0.18 or 0.19 Hybrid selection moves to Hybrid. Only explicitly saved tuning values missing from the current profile are copied. Circle settings stay unchanged. Scores recorded by retired modes keep their original labels in history and are excluded from the three current summaries.
 
 Circle defaults to a 70% radius and 100% turn strength. Start with Circle to check turn direction. If the first turn goes left, enable **Reverse camera drag**. Lower strength for an overshoot or raise it for an undershoot. The radius slider adjusts the inward approach and the period of the subsequent turns. It is an estimate based on walking time. The app does not know the player's world coordinates.
 
@@ -88,7 +117,7 @@ The original prototype was reported as blocked by Google Play Protect. Keep devi
 
 ## Build and verification
 
-Use JDK 17, Gradle 8.9, Android SDK 35, Android Gradle Plugin 8.7.3 and the existing Gradle project. Set ANDROID_HOME to the SDK. Minimum Android API is 30. The GitHub workflow still supports manual builds and pushes to main. It verifies the debug signature and publishes SnowRun-Mobile-APK.
+Use JDK 17, Gradle 8.9, Android SDK 35, Android Gradle Plugin 8.7.3 and the existing Gradle project. Set ANDROID_HOME to the SDK. Minimum Android API is 30. The GitHub workflow supports manual builds and pushes to main. It runs both JVM check suites, verifies the debug signature and publishes SnowRun-Mobile-APK.
 
 ```sh
 bash checks/run.sh

@@ -10,5 +10,10 @@ if [[ ! -f "$jar" ]]; then
 fi
 classes=$(mktemp -d)
 trap 'rm -rf "$classes"' EXIT
-javac --release 17 -cp "$jar" -d "$classes" app/src/main/java/com/snowrun/mobile/*.java checks/RunEngineChecks.java
+javac --release 17 -cp "$jar" -d "$classes" app/src/main/java/com/snowrun/mobile/*.java checks/*.java
+if [[ ${1:-} == --rocket-replay ]]; then
+    python3 checks/replay_rocket.py "${@:2}" | java -Djava.awt.headless=true -cp "$classes" com.snowrun.mobile.RocketReplay
+    exit
+fi
 java -Djava.awt.headless=true -cp "$classes" com.snowrun.mobile.RunEngineChecks "$@"
+java -Djava.awt.headless=true -cp "$classes" com.snowrun.mobile.RocketChecks
