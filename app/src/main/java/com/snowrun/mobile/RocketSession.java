@@ -19,7 +19,8 @@ final class RocketSession {
             REPEAT = "rocket_repeat",
             STEERING = "rocket_steering",
             DETECTION = "rocket_detection",
-            DEBUG = "rocket_debug";
+            DEBUG = "rocket_debug",
+            DELAY = "rocket_leave_tenths";
     private static final String STORAGE = "rocket_race_history";
     static Bitmap preview;
     private static final ArrayDeque<String> trace = new ArrayDeque<>();
@@ -40,6 +41,7 @@ final class RocketSession {
         engine =
                 new RocketEngine(
                         prefs.getBoolean(REPEAT, true), prefs.getInt(STEERING, 100), stats);
+        engine.setLeaveDelay(prefs.getInt(DELAY, RocketEngine.DEFAULT_TENTHS));
         checkpoint = started = now;
         engine.begin(now);
     }

@@ -2,6 +2,7 @@ package com.snowrun.mobile;
 
 import static com.snowrun.mobile.RunEngine.*;
 
+import android.Manifest;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -10,6 +11,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputType;
@@ -68,7 +70,10 @@ public class MainActivity extends Activity {
     private LinearLayout results;
     private TextView raceStats;
     private LinearLayout snowPane, rocketPane, snowStats, rocketStats;
-    private Button snowTab, rocketTab;
+    private Button snowTab, rocketTab, noticeSetup;
+    private Switch visibleControls;
+    private boolean syncingVisibility, hideOnGrant;
+    private static final int NOTICE_PERMISSION = 25;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -97,7 +102,7 @@ public class MainActivity extends Activity {
         TextView title = text("Snow Run Mobile", 28, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
-        TextView version = text("V0.24 • Experimental", 15, MUTED);
+        TextView version = text("V0.25 • Experimental", 15, MUTED);
         version.setGravity(Gravity.CENTER);
         layout.addView(version);
 
@@ -154,7 +159,7 @@ public class MainActivity extends Activity {
         rocketStats.addView(
                 text(
                         "Rates include active time spent loading and restarting. Reward screens are"
-                            + " counted once. Individual item quantities vary.",
+                                + " counted once. Individual item quantities vary.",
                         14,
                         MUTED));
         button(rocketStats, "View flight diagnostics").setOnClickListener(v -> diagnostics());
@@ -204,6 +209,7 @@ public class MainActivity extends Activity {
                 v -> {
                     prefs.edit().putBoolean(RocketSession.SELECTED, rocket).apply();
                     showTab(rocket);
+                    refreshControls();
                 });
         parent.addView(b, new LinearLayout.LayoutParams(0, dp(50), 1));
         return b;
@@ -240,12 +246,37 @@ public class MainActivity extends Activity {
 
     private void addRocketControls(LinearLayout pane) {
         heading(pane, "Rocket Race");
-        pane.addView(text("Target ×12     •     Exit delay 5 seconds", 17, GREEN));
+        pane.addView(text("Target ×12", 17, GREEN));
         pane.addView(
                 text(
                         "Open the Rocket Race menu and tap START. The macro steers through rings,"
-                            + " confirms ×12 and ends the flight after five seconds.",
+                                + " confirms ×12 and uses your leave delay.",
                         15,
+                        MUTED));
+        addLeaveDelay(pane);
+        visibleControls = new Switch(this);
+        visibleControls.setText("Show floating controls");
+        visibleControls.setTextColor(Color.WHITE);
+        visibleControls.setTextSize(16);
+        visibleControls.setMinHeight(dp(48));
+        visibleControls.setOnCheckedChangeListener(
+                (b, on) -> {
+                    if (syncingVisibility) return;
+                    if (!on && !RocketNotice.allowed(this)) {
+                        syncVisibility();
+                        setupNotifications(true);
+                    } else {
+                        setVisibilityMode(on);
+                    }
+                });
+        pane.addView(visibleControls);
+        noticeSetup = button(pane, "Enable notification controls");
+        noticeSetup.setOnClickListener(v -> setupNotifications(false));
+        pane.addView(
+                text(
+                        "Drag to move. Tap − for a bubble. Hide keeps the macro running. Use the"
+                            + " Rocket Race notification to show controls or stop.",
+                        14,
                         MUTED));
         toggle(pane, "Automatic restart", RocketSession.REPEAT, true);
         slider(pane, "Steering sensitivity", RocketSession.STEERING, 60, 140, 100);
@@ -254,9 +285,104 @@ public class MainActivity extends Activity {
         pane.addView(
                 text(
                         "Debug keeps one annotated flight image and a short event log in memory."
-                            + " Turning it off clears them.",
+                                + " Turning it off clears them.",
                         14,
                         MUTED));
+    }
+
+    private void addLeaveDelay(LinearLayout pane) {
+        String title = "×12 Leave Delay";
+        pane.addView(text(title, 16, Color.WHITE));
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        pane.addView(row);
+        int value =
+                (int)
+                        (RocketEngine.delay(
+                                        prefs.getInt(
+                                                RocketSession.DELAY, RocketEngine.DEFAULT_TENTHS))
+                                / 100);
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(50);
+        bar.setProgress(value);
+        bar.setContentDescription(title);
+        TextView amount = text("", 16, GREEN);
+        amount.setGravity(Gravity.END);
+        row.addView(bar, new LinearLayout.LayoutParams(0, dp(46), 1));
+        row.addView(amount, new LinearLayout.LayoutParams(dp(72), -2));
+        SeekBar.OnSeekBarChangeListener change =
+                new SeekBar.OnSeekBarChangeListener() {
+                    public void onStartTrackingTouch(SeekBar s) {}
+
+                    public void onStopTrackingTouch(SeekBar s) {}
+
+                    public void onProgressChanged(SeekBar s, int n, boolean user) {
+                        String label = String.format(Locale.getDefault(), "%.1f s", n / 10f);
+                        amount.setText(label);
+                        s.setStateDescription(label);
+                        if (user) prefs.edit().putInt(RocketSession.DELAY, n).apply();
+                    }
+                };
+        change.onProgressChanged(bar, value, false);
+        bar.setOnSeekBarChangeListener(change);
+    }
+
+    private void setVisibilityMode(boolean visible) {
+        prefs.edit()
+                .putString(
+                        ControlState.MODE,
+                        (visible ? ControlState.Mode.EXPANDED : ControlState.Mode.HIDDEN).name())
+                .apply();
+        refreshControls();
+    }
+
+    private void syncVisibility() {
+        boolean allowed = RocketNotice.allowed(this);
+        syncingVisibility = true;
+        visibleControls.setChecked(
+                ControlState.Mode.read(prefs.getString(ControlState.MODE, ""), allowed)
+                        != ControlState.Mode.HIDDEN);
+        syncingVisibility = false;
+        noticeSetup.setVisibility(allowed ? View.GONE : View.VISIBLE);
+    }
+
+    private void setupNotifications(boolean hide) {
+        hideOnGrant = hide;
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && (!prefs.getBoolean("asked_for_notice", false)
+                        || shouldShowRequestPermissionRationale(
+                                Manifest.permission.POST_NOTIFICATIONS))) {
+            prefs.edit().putBoolean("asked_for_notice", true).apply();
+            requestPermissions(
+                    new String[] {Manifest.permission.POST_NOTIFICATIONS}, NOTICE_PERMISSION);
+            return;
+        }
+        try {
+            startActivity(
+                    new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+        } catch (RuntimeException unavailable) {
+            hideOnGrant = false;
+            Toast.makeText(
+                            this,
+                            "Enable notifications for Snow Run Mobile in Android Settings.",
+                            Toast.LENGTH_LONG)
+                    .show();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == NOTICE_PERMISSION) finishNoticeSetup();
+    }
+
+    private void finishNoticeSetup() {
+        if (hideOnGrant && RocketNotice.allowed(this)) setVisibilityMode(false);
+        hideOnGrant = false;
+        syncVisibility();
     }
 
     private void diagnostics() {
@@ -339,6 +465,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        finishNoticeSetup();
         // Reflect permission changes when returning from Android Settings.
         refreshControls();
         // Samsung may finish binding the service after returning to the app.
@@ -553,6 +680,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshControls() {
+        syncVisibility();
         boolean agreed = prefs.getBoolean(CONSENT, false);
         boolean enabled = isAccessibilityEnabled();
         boolean showOverlay = agreed && prefs.getBoolean(MacroService.OVERLAY_ENABLED, true);
@@ -574,8 +702,12 @@ public class MainActivity extends Activity {
                 overlayStatus.setText("OFF — automation stopped. Android access is unchanged.");
             } else if (step != AccessSetup.READY) {
                 overlayStatus.setText("ON — waiting for the Accessibility service.");
+            } else if (prefs.getBoolean(RocketSession.SELECTED, false)
+                    && !visibleControls.isChecked()) {
+                overlayStatus.setText(
+                        "ON — use the Rocket Race notification to start, stop or show controls.");
             } else {
-                overlayStatus.setText("ON — open Roblox to show the floating START button.");
+                overlayStatus.setText("ON — open Roblox to use the floating controls.");
             }
         } finally {
             refreshing = false;

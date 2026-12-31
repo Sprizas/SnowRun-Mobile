@@ -132,9 +132,7 @@ public final class RocketChecks {
         check(e.deadline == 19660 && e.state == MAX_MULTIPLIER_REACHED, "one monotonic deadline");
         for (long t = 15020; t < 19660; t += 360) {
             Action a = tick(e, max, t);
-            check(
-                    e.state == FIVE_SECOND_WAIT && a.kind != Kind.TAP && e.deadline == 19660,
-                    "safe flight");
+            check(e.state == EXIT_WAIT && a.kind != Kind.TAP && e.deadline == 19660, "safe flight");
             check(a.kind != Kind.MOVE || a.ms + t < 19660, "release before exit");
         }
         check(e.due(19659) == null, "never early");
@@ -206,6 +204,237 @@ public final class RocketChecks {
         check(p.originX == .16f && p.originY == .7f, "joystick calibration");
     }
 
+    private static void leaveDelay() throws Exception {
+        View max = frame("twelve"),
+                yes = frame("confirm"),
+                menu = frame("menu"),
+                rewards = frame("reward");
+        check(
+                RocketEngine.DEFAULT_TENTHS == 50
+                        && RocketEngine.delay(-2) == 0
+                        && RocketEngine.delay(52) == 5000,
+                "safe defaults and bounds");
+        for (int n = 0; n <= 50; n++) {
+            RocketEngine e = new RocketEngine(true, 100, new RocketStats());
+            e.setLeaveDelay(n);
+            e.begin(0);
+            check(
+                    tick(e, max, 100).kind != Kind.TAP && e.deadline < 0,
+                    "need second ×12 observation");
+            Action confirmed = e.step(max, 460, 487);
+            long due = 487 + n * 100L;
+            check(e.deadline == due, "wait starts at confirmation");
+            check(
+                    e.hasExitFrameAt(due) == (due - 460 <= 520),
+                    "rescan if deadline would outlive the button");
+            check((confirmed.kind == Kind.TAP) == (n == 0), "only zero taps on the same frame");
+            if (n > 0) {
+                for (long t = 487 + 360; t < due; t += 360) {
+                    Action a = tick(e, max, t);
+                    check(e.deadline == due && a.kind != Kind.TAP, "repeat must not rearm");
+                    check(a.kind != Kind.MOVE || t + a.ms < due, "no overrun");
+                }
+                check(e.due(due - 1) == null, "not one millisecond early");
+                confirmed = e.due(due);
+            }
+            check(
+                    confirmed != null
+                            && confirmed.kind == Kind.TAP
+                            && confirmed.x == max.endX
+                            && confirmed.y == max.endY,
+                    "correct end button");
+            e.setLeaveDelay(50);
+            check(
+                    e.deadline == due && e.due(due + 1) == null,
+                    "no duplicate exit or late reschedule");
+            check(tick(e, yes, due + 360).kind == Kind.TAP, "continue to Yes");
+            e.stop();
+        }
+
+        RocketStats stats = new RocketStats();
+        RocketEngine e = new RocketEngine(true, 100, stats);
+        e.begin(0);
+        tick(e, menu, 1);
+        for (int i = 0; i < 4; i++) {
+            int t = i * 12000;
+            e.setLeaveDelay(27);
+            tick(e, max, t + 500);
+            tick(e, max, t + 860);
+            check(e.deadline == t + 3560, "independent countdown for each race");
+            tick(e, max, t + 1220);
+            e.setLeaveDelay(5);
+            check(
+                    e.deadline == t + 1360 && e.due(t + 1359) == null,
+                    "live edit relative to first confirmation");
+            if (i % 2 == 1) {
+                e.setLeaveDelay(0);
+                check(
+                        e.deadline == t + 860 && e.due(t + 1221) != null,
+                        "elapsed shortened delay exits immediately");
+            } else check(e.due(t + 1360) != null, "live 0.5s");
+            tick(e, yes, t + 1750);
+            tick(e, rewards, t + 2400);
+            check(e.deadline < 0 && stats.success == i + 1, "completion disarms timer");
+            check(tick(e, menu, t + 12000).kind == Kind.TAP, "restart after reward");
+        }
+        e.setLeaveDelay(27);
+        tick(e, max, 48500);
+        tick(e, max, 48860);
+        e.stop();
+        e.setLeaveDelay(0);
+        check(e.due(48861) == null && e.deadline < 0, "stop disarms even after a setting change");
+    }
+
+    private static void controls() {
+        check(
+                !ControlState.dragged(3, 4, 5) && ControlState.dragged(-4, 4, 5),
+                "touch slop distinguishes tap and drag");
+        for (ControlState.Mode mode : ControlState.Mode.values()) {
+            check(ControlState.Mode.read(mode.name(), true) == mode, "visibility round trip");
+        }
+        check(
+                ControlState.Mode.read("HIDDEN", false) == ControlState.Mode.EXPANDED,
+                "permission revoked must leave a stop control");
+        check(ControlState.Mode.read("other", true) == ControlState.Mode.EXPANDED, "unknown mode");
+        ControlState initial = new ControlState(56, 24, 2690, 1200, 630, 120);
+        ControlState.Position drag = initial.place(730, 810, false);
+        float fx = initial.fractionX(drag.x), fy = initial.fractionY(drag.y);
+        ControlState.Position restored = initial.restore(fx, fy, false);
+        check(restored.x == 730 && restored.y == 810, "restore expanded after minimizing");
+        for (int[] size :
+                new int[][] {
+                    {2712, 1220}, {1280, 720}, {2400, 1080}, {1920, 1200}, {1024, 768}, {800, 360}
+                }) {
+            ControlState panel = new ControlState(56, 26, size[0] - 40, size[1] - 24, 600, 118);
+            ControlState bubble = new ControlState(56, 26, size[0] - 40, size[1] - 24, 118, 118);
+            ControlState.Position adjusted = panel.restore(fx, fy, false);
+            check(
+                    Math.abs(panel.fractionX(adjusted.x) - fx) < .01f
+                            && Math.abs(panel.fractionY(adjusted.y) - fy) < .01f,
+                    "proportional restoration");
+            check(
+                    panel.restore(-1, 5, false).x == 56
+                            && panel.restore(-1, 5, false).y == panel.maxY,
+                    "clamp saved positions");
+            int midX = (bubble.left + bubble.maxX) / 2, midY = (bubble.top + bubble.maxY) / 2;
+            check(
+                    bubble.place(57, midY, true).x == bubble.left
+                            && bubble.place(size[0], midY, true).x == bubble.maxX,
+                    "snap sides");
+            check(
+                    bubble.place(midX, 32, true).y == bubble.top
+                            && bubble.place(midX, size[1] - 145, true).y == bubble.maxY,
+                    "snap top and bottom");
+            ControlState.Position edge =
+                    bubble.restore(bubble.fractionX(bubble.maxX), bubble.fractionY(midY), true);
+            check(
+                    edge.x == bubble.maxX && edge.y == midY,
+                    "bubble round trip independent of expanded coordinates");
+        }
+        check(ControlState.coversHud(1120, 300, 120, 120, 1280, 720), "protect reward bar");
+        check(
+                ControlState.coversHud(580, 450, 160, 130, 1280, 720),
+                "protect Start and Yes buttons");
+    }
+
+    private static void noticeDuringFlight() throws Exception {
+        RocketEngine e = new RocketEngine(true, 100, new RocketStats());
+        class Host implements ControlState.Actions {
+            ControlState.Mode display = ControlState.Mode.EXPANDED;
+            int starts, stops;
+
+            public void startFromNotice() {
+                starts++;
+                e.begin(0);
+            }
+
+            public void stopFromNotice() {
+                stops++;
+                e.stop();
+            }
+
+            public void visibility(ControlState.Mode mode) {
+                display = mode;
+            }
+
+            void press(ControlState.Command command) {
+                ControlState.dispatch(
+                        command, e.state != IDLE && e.state != STOPPED, display, this);
+            }
+        }
+        Host host = new Host();
+        host.press(ControlState.Command.HIDE);
+        host.press(ControlState.Command.START);
+        host.press(ControlState.Command.START);
+        check(
+                host.display == ControlState.Mode.HIDDEN && host.starts == 1,
+                "start once while hidden");
+        View max = frame("twelve");
+        tick(e, max, 100);
+        tick(e, max, 460);
+        long due = e.deadline;
+        host.press(ControlState.Command.SHOW);
+        check(host.display == ControlState.Mode.EXPANDED, "notification restores expanded");
+        host.visibility(ControlState.Mode.MINIMIZED);
+        tick(e, max, 820);
+        host.visibility(ControlState.Mode.EXPANDED);
+        host.press(ControlState.Command.HIDE);
+        tick(e, max, 1180);
+        host.press(ControlState.Command.DISMISS);
+        check(
+                host.display == ControlState.Mode.EXPANDED,
+                "lost notification recovers hidden controls");
+        host.press(ControlState.Command.HIDE);
+        check(
+                e.state == EXIT_WAIT && e.deadline == due && host.starts == 1 && host.stops == 0,
+                "mode changes leave running session and alarm intact");
+        tick(e, max, due - 200);
+        host.press(ControlState.Command.STOP);
+        check(
+                host.stops == 1
+                        && e.state == STOPPED
+                        && e.due(due) == null
+                        && e.deadline < 0
+                        && host.display == ControlState.Mode.HIDDEN,
+                "hidden STOP cancels pending deadline");
+    }
+
+    private static void overlayFixtures() throws Exception {
+        // Simulate the legacy screenshot mask in normalized 678 x 305 frames.
+        // No real WindowManager or Android input is exercised by these checks.
+        for (int[] wh : new int[][] {{192, 40}, {192, 104}, {40, 40}}) {
+            ControlState bounds = new ControlState(10, 12, WIDTH - 10, HEIGHT - 10, wh[0], wh[1]);
+            for (int[] xy : new int[][] {{575, 130}, {281, 205}, {20, 200}}) {
+                ControlState.Position desired = bounds.place(xy[0], xy[1], wh[0] == 40);
+                check(
+                        bounds.forCapture(desired, WIDTH, HEIGHT, false) == desired,
+                        "window capture allows arbitrary position");
+                ControlState.Position actual = bounds.forCapture(desired, WIDTH, HEIGHT, true);
+                for (String scene : new String[] {"menu", "twelve", "eight", "confirm", "reward"}) {
+                    int[] p = image(scene);
+                    for (int i = actual.y; i < actual.y + wh[1]; i++) {
+                        Arrays.fill(
+                                p, i * WIDTH + actual.x, i * WIDTH + actual.x + wh[0], 0xff161e25);
+                    }
+                    View v = vision.read(p, 1);
+                    boolean readable =
+                            switch (scene) {
+                                case "menu" -> v.menu;
+                                case "twelve" -> v.maximum();
+                                case "eight" -> v.multiplier == 8 && !v.maximum();
+                                case "confirm" -> v.yesX > 0;
+                                case "reward" -> v.rewards;
+                                default -> false;
+                            };
+                    check(
+                            readable,
+                            "masked " + scene + " at " + actual.x + "," + actual.y + " width "
+                                    + wh[0]);
+                }
+            }
+        }
+    }
+
     private static void switchOrStop() throws Exception {
         RocketEngine e = new RocketEngine(true, 100, new RocketStats());
         e.begin(0);
@@ -230,6 +459,10 @@ public final class RocketChecks {
         pixels();
         loop();
         steering();
+        leaveDelay();
+        controls();
+        noticeDuringFlight();
+        overlayFixtures();
         switchOrStop();
         System.out.println("Passed " + assertions + " Rocket Race assertions.");
     }

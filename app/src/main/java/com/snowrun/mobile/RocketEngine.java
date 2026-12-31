@@ -14,7 +14,7 @@ final class RocketEngine {
         COUNTDOWN,
         FLYING,
         MAX_MULTIPLIER_REACHED,
-        FIVE_SECOND_WAIT,
+        EXIT_WAIT,
         END_RACE,
         CLAIM_REWARDS,
         RESTART,
@@ -22,7 +22,20 @@ final class RocketEngine {
         STOPPED
     }
 
-    static final long EXIT_DELAY = 5000;
+    static final int DEFAULT_TENTHS = 50;
+    private long delayMs = delay(DEFAULT_TENTHS);
+
+    static long delay(int tenths) {
+        return 100L * Math.max(0, Math.min(50, tenths));
+    }
+
+    // Only a deliberate change can adjust an armed deadline. Never restart
+    // the interval from the edit time or postpone an exit already dispatched.
+    void setLeaveDelay(int tenths) {
+        delayMs = delay(tenths);
+        if (deadline >= 0 && lastEnd < 0 && achieved >= 0) deadline = achieved + delayMs;
+    }
+
     private static final long FRESH_MS = 520;
     Phase state = Phase.IDLE;
     private final boolean repeat;
@@ -109,6 +122,14 @@ final class RocketEngine {
         if (counted && startedHere) stats.cycle(now - cycleAt);
         reset(now);
         state = Phase.RESTART;
+    }
+
+    boolean hasExitFrameAt(long time) {
+        return last != null
+                && last.maximum()
+                && last.health != 0
+                && time >= observed
+                && time - observed <= FRESH_MS;
     }
 
     /** Called both by the exact deadline alarm and when a new frame arrives late. */
@@ -261,11 +282,11 @@ final class RocketEngine {
                 if (firstGold < 0) firstGold = captured;
                 if (++goldFrames >= 2 && captured - firstGold >= 200) {
                     achieved = now;
-                    deadline = now + EXIT_DELAY;
+                    deadline = achieved + delayMs;
                     state = Phase.MAX_MULTIPLIER_REACHED;
                 }
             }
-        } else if (now < deadline) state = Phase.FIVE_SECOND_WAIT;
+        } else if (now < deadline) state = Phase.EXIT_WAIT;
         if (deadline >= 0 && now >= deadline) {
             Action exit = due(now);
             if (exit != null) return exit;
