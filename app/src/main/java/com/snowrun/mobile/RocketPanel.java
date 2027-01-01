@@ -30,6 +30,7 @@ final class RocketPanel {
     private ControlState area;
     private boolean bubble, dragging, running, legacy, debug;
     private int width, height;
+    private long attachedAt;
 
     RocketPanel(Context c, WindowManager wm, SharedPreferences prefs, Commands commands) {
         this.context = c;
@@ -123,6 +124,14 @@ final class RocketPanel {
         params.setTitle("Rocket Race controls");
     }
 
+    boolean attached() {
+        return root != null && root.isAttachedToWindow();
+    }
+
+    boolean detached(Mode mode, long now) {
+        return ControlState.needsRepair(mode, root != null, attached(), now - attachedAt);
+    }
+
     void show(
             Mode mode,
             boolean active,
@@ -198,7 +207,9 @@ final class RocketPanel {
         if (rebuild) {
             try {
                 wm.addView(root, params);
+                attachedAt = android.os.SystemClock.elapsedRealtime();
             } catch (RuntimeException e) {
+                RocketLog.failure("Adding Rocket Race controls", e);
                 remove();
             }
         }
@@ -217,7 +228,8 @@ final class RocketPanel {
         if (root == null || !root.isAttachedToWindow()) return;
         try {
             wm.updateViewLayout(root, params);
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException failure) {
+            RocketLog.failure("Updating Rocket Race controls", failure);
             remove();
         }
     }

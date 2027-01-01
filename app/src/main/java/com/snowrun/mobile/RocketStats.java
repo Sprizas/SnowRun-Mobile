@@ -4,6 +4,7 @@ import java.util.Locale;
 
 /** Cumulative time includes loading, rewards, failed attempts and active recovery time. */
 final class RocketStats {
+    long interruptions, automatic, lastSuccessful;
     long completed,
             success,
             rewards,
@@ -43,12 +44,15 @@ final class RocketStats {
     String summary() {
         return String.format(
                 Locale.getDefault(),
-                "%d completed  •  %d reached ×12  •  %d early endings\n"
+                "All sessions  •  %.1f runs/hour  •  %d interrupted\n"
+                    + "%d completed  •  %d reached ×12  •  %d early endings\n"
                     + "%.1f ×12 cycles/hour  •  %.1f%% success\n"
                     + "Average flight to ×12  %s\n"
                     + "Average full cycle  %s\n"
                     + "%d reward screens  •  %.1f/hour\n"
                     + "%d recovery attempts  •  %.1f min active",
+                hourly(completed),
+                interruptions,
                 completed,
                 success,
                 completed - success,

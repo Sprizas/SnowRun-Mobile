@@ -25,6 +25,7 @@ final class RocketVision {
 
     static final class View {
         boolean menu, loading, countdown, finished, rewards, lobby;
+        float reconnectX, reconnectY;
         float yesX, yesY, startX, startY, endX, endY, barX, barTop, barHeight, confidence, fill;
         float buttonScore, aspect = 1, joyX = .203f, joyY = .742f, joyScale = 1;
         int health = -1, multiplier;

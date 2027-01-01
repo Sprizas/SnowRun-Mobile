@@ -23,6 +23,13 @@ final class RocketEngine {
     }
 
     static final int DEFAULT_TENTHS = 50;
+    final RaceWatch watch = new RaceWatch();
+    private int confirmations, newRaceFrames, reconnectFrames, reconnectAttempts;
+    long reconnectAt = -1;
+    private long firstNewRace = -1;
+    private long unconfirmedFull = -1;
+    private float reconnectX, reconnectY;
+    boolean reconnectTap;
     private long delayMs = delay(DEFAULT_TENTHS);
 
     static long delay(int tenths) {
@@ -66,6 +73,7 @@ final class RocketEngine {
 
     void begin(long now) {
         if (state == Phase.IDLE) {
+            watch.reset(now);
             state = Phase.FIND_RACE_MENU;
             waitingSince = now;
         }
@@ -79,6 +87,9 @@ final class RocketEngine {
     }
 
     private void reset(long now) {
+        watch.reset(now);
+        confirmations = newRaceFrames = 0;
+        unconfirmedFull = -1;
         inRace = counted = rewardSeen = startedHere = false;
         lastYes =
                 achieved =
@@ -99,9 +110,13 @@ final class RocketEngine {
         return new Action(Kind.TAP, x, y, 90, null);
     }
 
+    private void retried() {
+        stats.recoveries++;
+        watch.pending = true;
+    }
+
     private void recover(long now) {
         if (state != Phase.RECOVERY || now - waitingSince > 8000) {
-            stats.recoveries++;
             waitingSince = now;
         }
         state = Phase.RECOVERY;
@@ -109,6 +124,7 @@ final class RocketEngine {
 
     private void completion(long now) {
         if (inRace && !counted) {
+            watch.progress(RaceWatch.Stage.RESULT, now);
             stats.complete(achieved >= 0, startedHere && achieved >= 0 ? achieved - flightAt : -1);
             counted = true;
             deadline = -1;
@@ -119,6 +135,7 @@ final class RocketEngine {
     }
 
     private void returned(long now) {
+        watch.progress(RaceWatch.Stage.RETURN, now);
         if (counted && startedHere) stats.cycle(now - cycleAt);
         reset(now);
         state = Phase.RESTART;
@@ -134,7 +151,8 @@ final class RocketEngine {
 
     /** Called both by the exact deadline alarm and when a new frame arrives late. */
     Action due(long now) {
-        if (deadline < 0
+        if (now < watch.resumeAt
+                || deadline < 0
                 || now < deadline
                 || last == null
                 || now - observed > FRESH_MS
@@ -142,15 +160,19 @@ final class RocketEngine {
                 || state == Phase.STOPPED
                 || last.health == 0) return null;
         if (last.yesX > 0) {
-            if (lastEnd < 0 || lastYes >= 0 && now - lastYes < 1800) return null;
-            if (lastYes >= 0) stats.recoveries++;
+            if (lastEnd < 0 || confirmations >= 2 || lastYes >= 0 && now - lastYes < 1800)
+                return null;
+            if (lastYes >= 0) retried();
+            confirmations++;
+            watch.progress(RaceWatch.Stage.YES, now);
             lastYes = now;
             state = Phase.END_RACE;
             return tap(last.yesX, last.yesY);
         }
-        if (!last.maximum()) return null;
+        if (!last.maximum() || exitAttempts >= 3) return null;
         if (lastEnd >= 0 && now - lastEnd < (exitAttempts < 3 ? 1400 : 6500)) return null;
-        if (exitAttempts > 0) stats.recoveries++;
+        if (exitAttempts > 0) retried();
+        watch.progress(RaceWatch.Stage.END, now);
         lastEnd = now;
         exitAttempts++;
         state = Phase.END_RACE;
@@ -159,15 +181,16 @@ final class RocketEngine {
 
     private Action start(View f, long now) {
         if (lastStart >= 0 && now - lastStart < 1600) return waitFor(120);
-        if (retries >= 3 && now - lastStart < 7000) {
+        if (retries >= 3) {
             recover(now);
             return waitFor(420);
         }
-        if (retries++ > 0) stats.recoveries++;
+        if (retries++ > 0) retried();
         if (!startedHere) {
             startedHere = true;
             cycleAt = now;
         }
+        watch.progress(RaceWatch.Stage.START, now);
         lastStart = waitingSince = now;
         state = Phase.START_RACE;
         return tap(f.startX, f.startY);
@@ -179,18 +202,68 @@ final class RocketEngine {
             recover(now);
             return waitFor(450);
         }
-        if (approaches++ > 0) stats.recoveries++;
+        if (approaches++ > 0) retried();
         lastLobby = now;
         state = Phase.FIND_RACE_MENU;
         return new Action(Kind.MOVE, 0, 1, 310, null);
     }
 
+    void invalidateFrame() {
+        last = null;
+        goldFrames = finishFrames = lobbyFrames = reconnectFrames = newRaceFrames = 0;
+        firstGold = -1;
+    }
+
+    private Action halt(String reason) {
+        stop();
+        return new Action(Kind.STOP, 0, 0, 0, reason);
+    }
+
+    private Action timeout(long now, long delay) {
+        invalidateFrame();
+        if (delay < 0) return halt(watch.reason + " • Check Roblox");
+        stats.recoveries++;
+        // Permit one more verified button or short pull on a fresh pair of
+        // lobby frames. Retain the completed result and the original ×12 time.
+        approaches = Math.min(1, approaches);
+        retries = Math.min(2, retries);
+        exitAttempts = Math.min(2, exitAttempts);
+        confirmations = Math.min(1, confirmations);
+        pilot = new RocketPilot(sensitivity);
+        state = Phase.RECOVERY;
+        waitingSince = now;
+        return waitFor(delay);
+    }
+
+    private Action reconnect(View v, long now) {
+        state = Phase.RECOVERY;
+        if (Math.abs(v.reconnectX - reconnectX) > .024f
+                || Math.abs(v.reconnectY - reconnectY) > .04f) reconnectFrames = 0;
+        reconnectX = v.reconnectX;
+        reconnectY = v.reconnectY;
+        if (++reconnectFrames < 2 || now < reconnectAt) return waitFor(360);
+        if (reconnectAttempts >= 3) return halt("Roblox disconnected • Rejoin manually");
+        if (!repeat && counted) return finish(now);
+        if (reconnectAttempts == 0) {
+            if (inRace && !counted) stats.interruptions++;
+            // Rejoining a server must never carry an exit or Yes authorization.
+            reset(now);
+        }
+        watch.network(now);
+        stats.recoveries++;
+        reconnectAt = now + (6000L << reconnectAttempts++);
+        reconnectTap = true;
+        return tap(v.reconnectX, v.reconnectY);
+    }
+
     Action step(View f, long captured, long now) {
+        reconnectTap = false;
         if (state == Phase.STOPPED || state == Phase.IDLE) return waitFor(0);
+        if (now < watch.resumeAt) return waitFor(watch.resumeAt - now);
+        long timeout = watch.poll(now);
+        if (timeout != 0) return timeout(now, timeout);
         if (captured <= lastInput || captured > now || now - captured > FRESH_MS) {
-            last = null;
-            firstGold = -1;
-            goldFrames = 0;
+            invalidateFrame();
             return waitFor(10);
         }
         lastInput = captured;
@@ -201,6 +274,31 @@ final class RocketEngine {
             fps = fps == 0 ? rate : fps * .76f + rate * .24f;
         }
         previousFrame = captured;
+        if (f.reconnectX > 0) return reconnect(f, now);
+        reconnectFrames = 0;
+        if (reconnectAttempts > 0 && (f.menu || f.flight() || f.lobby)) {
+            reconnectAttempts = 0;
+            reconnectAt = -1;
+            if (watch.pending) watch.successes++;
+            watch.reset(now);
+        }
+        // A missing menu between two races must not strand the next flight
+        // behind the old result latch. Only reuse this path AFTER observing
+        // a result. An occluded gauge can read zero during a live ×12 flight.
+        boolean freshRace =
+                f.flight()
+                        && !f.loading
+                        && (f.countdown
+                                || counted
+                                        && !f.maximum()
+                                        && (rewardSeen || f.fill < .07f && f.player != null));
+        if (freshRace && newRaceFrames == 0) firstNewRace = captured;
+        newRaceFrames = freshRace ? newRaceFrames + 1 : 0;
+        boolean confirmedNext = newRaceFrames >= 2 && captured - firstNewRace >= 200;
+        if (counted && confirmedNext) {
+            if (!repeat) return finish(now);
+            returned(now);
+        }
         lobbyFrames = f.lobby ? lobbyFrames + 1 : 0;
         finishFrames = f.finished ? finishFrames + 1 : 0;
         if (!f.maximum() || lastSeen < 0 || captured - lastSeen > 850) {
@@ -209,13 +307,18 @@ final class RocketEngine {
         }
 
         if (f.finished || f.rewards) {
-            if (f.rewards || finishFrames >= 2) completion(now);
+            if (f.rewards || finishFrames >= 2) {
+                watch.progress(RaceWatch.Stage.RESULT, now);
+                completion(now);
+            }
             if (f.rewards && counted && !rewardSeen) {
                 stats.rewards++;
                 rewardSeen = true;
             }
             return waitFor(125);
         }
+        if (!inRace && watch.stage == RaceWatch.Stage.RESULT && (f.menu || f.flight()))
+            watch.reset(now);
         if (f.menu) {
             if (inRace) {
                 completion(now);
@@ -230,7 +333,10 @@ final class RocketEngine {
             if (counted && !repeat)
                 return rewardSeen || now - waitingSince > 8000 ? finish(now) : waitFor(150);
             if (counted && !rewardSeen && now - waitingSince < 6000) return waitFor(150);
-            if (counted) state = Phase.RESTART;
+            if (counted) {
+                watch.progress(RaceWatch.Stage.RETURN, now);
+                state = Phase.RESTART;
+            }
             return approach(now);
         }
         if (counted) {
@@ -244,6 +350,7 @@ final class RocketEngine {
             return yes != null ? yes : waitFor(100);
         }
         if (!f.flight() || f.loading) {
+            if (f.loading) watch.progress(RaceWatch.Stage.LOADING, now);
             if (f.loading || state == Phase.START_RACE) state = Phase.LOADING;
             if ((inRace && now - lastSeen > 2800) || (!inRace && now - waitingSince > 18000))
                 recover(now);
@@ -253,13 +360,14 @@ final class RocketEngine {
         lastSeen = captured;
         if (f.countdown) {
             // A new countdown after a lost return sequence invalidates the old exit alarm.
-            if (inRace && gap > 1500) {
+            if (inRace && (gap > 1500 || (achieved >= 0 && confirmedNext))) {
                 completion(now);
                 if (!repeat) return finish(now);
                 returned(now);
             }
             if (!inRace) {
                 pilot.calibrate(f);
+                watch.progress(RaceWatch.Stage.COUNTDOWN, now);
                 state = Phase.COUNTDOWN;
             }
             return waitFor(60);
@@ -267,6 +375,7 @@ final class RocketEngine {
         if (!inRace) {
             // Guard against a missing countdown glyph at the first HUD frame.
             if (f.fill == 0 && f.rings.isEmpty() && f.player == null) {
+                watch.progress(RaceWatch.Stage.COUNTDOWN, now);
                 state = Phase.COUNTDOWN;
                 return waitFor(40);
             }
@@ -276,11 +385,19 @@ final class RocketEngine {
             lastLobby = -1;
             if (f.fill < .04) pilot.calibrate(f);
         }
+        watch.flight(f.fill, now);
         if (achieved < 0) {
+            // A nearly full gauge without a verified star is a reason to
+            // recalibrate the viewport, never a substitute for the star.
+            if (f.fill > .93f && !f.maximum() && watch.attempts == 0) {
+                if (unconfirmedFull < 0) unconfirmedFull = now;
+                if (now - unconfirmedFull > 6500) watch.expiry = Math.min(watch.expiry, now);
+            } else unconfirmedFull = -1;
             state = Phase.FLYING;
             if (f.maximum()) {
                 if (firstGold < 0) firstGold = captured;
                 if (++goldFrames >= 2 && captured - firstGold >= 200) {
+                    watch.progress(RaceWatch.Stage.MAXIMUM, now);
                     achieved = now;
                     deadline = achieved + delayMs;
                     state = Phase.MAX_MULTIPLIER_REACHED;

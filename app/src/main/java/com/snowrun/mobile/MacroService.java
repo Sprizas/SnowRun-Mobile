@@ -19,13 +19,20 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Snow Run Mobile V0.25. Only the main thread may change permissions, UI or gestures. */
+/** Snow Run Mobile V0.26. Only the main thread may change permissions, UI or gestures. */
 public class MacroService extends AccessibilityService {
     private static final float JOY_X = .214f, JOY_Y = .72f;
     private final Handler h = new Handler(Looper.getMainLooper());
     private WindowManager wm;
     private Button overlay;
     private SharedPreferences prefs;
+    private boolean uncertain, captureWindow, handingOff;
+    private long nextWindowProbe, noticeCheck, panelCheck;
+    private final RocketHealth.Retry panelFailures = new RocketHealth.Retry(5, 500, 8000);
+    private final java.util.concurrent.atomic.AtomicBoolean processing =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private boolean monitoringError;
+
     private RocketSession rocket;
     private RocketPanel panel;
     private boolean noticePosted, noticeRunning, noticeHidden, shade, windowCaptureFailed;
@@ -46,37 +53,165 @@ public class MacroService extends AccessibilityService {
                 @Override
                 public void run() {
                     if (!connected) return;
-                    refreshOverlay();
-                    if (connected) h.postDelayed(this, 500);
+                    try {
+                        refreshOverlay();
+                        watchdog();
+                        monitoringError = false;
+                    } catch (RuntimeException e) {
+                        if (!monitoringError) RocketLog.failure("Overlay monitor error", e);
+                        if (monitoringError && rocketActive()) stop("Android window monitor error");
+                        monitoringError = true;
+                    } finally {
+                        if (connected) h.postDelayed(this, 500);
+                    }
                 }
             };
     private final Runnable captureTask = this::capture;
     private final SharedPreferences.OnSharedPreferenceChangeListener consentListener =
             (p, key) -> {
                 if (MainActivity.CONSENT.equals(key) && !hasConsent()) {
+                    RocketGuard.abandon(this, "Consent revoked");
                     stop("Consent revoked");
                     RocketSession.clearDebug();
                     removeOverlay();
                     disableSelf();
                 } else if (RocketSession.SELECTED.equals(key)) {
+                    RocketGuard.abandon(this, "Macro changed");
                     stop("Macro changed");
                     rocketLabel = startLabel();
                     windowAccess();
                     refreshOverlay();
                 } else if (RocketSession.DELAY.equals(key) && rocket != null) {
                     rocket.engine.setLeaveDelay(p.getInt(key, RocketEngine.DEFAULT_TENTHS));
+                    RocketLog.event(
+                            "Leave delay edited • ms=" + RocketEngine.delay(p.getInt(key, 50)));
                     armExit();
                     showRocket();
                 } else if (ControlState.MODE.equals(key)) {
+                    panelCheck = 0;
+                    panelFailures.ok();
+                    if (rocketSelected()) RocketLog.event("Controls " + mode());
                     // Visibility changes are presentation only. In particular a touch
                     // should never be interpreted as a change of foreground app.
                     updateNotice();
                     if (mode() == ControlState.Mode.HIDDEN && panel != null) panel.remove();
                     else if (active || panel != null && panel.bounds() != null) showRocket();
-                } else if (OVERLAY_ENABLED.equals(key)) refreshOverlay();
-                else if (MODE_KEY.equals(key) && !active && overlay != null)
+                } else if (OVERLAY_ENABLED.equals(key)) {
+                    if (!overlayEnabled()) RocketGuard.abandon(this, "Master switch off");
+                    panelCheck = 0;
+                    panelFailures.ok();
+                    refreshOverlay();
+                } else if (MODE_KEY.equals(key) && !active && overlay != null)
                     overlay.setText(startLabel());
             };
+
+    boolean rocketActive() {
+        return active && rocket != null;
+    }
+
+    void noticeRemoved() {
+        noticePosted = false;
+        noticeCheck = 0;
+    }
+
+    private void watchdog() {
+        long now = SystemClock.elapsedRealtime();
+        if (noticePosted && rocketSelected() && now >= noticeCheck) {
+            noticeCheck = now + 10000;
+            if (!RocketNotice.present(this)) {
+                noticeRemoved();
+                RocketLog.event("Control notification missing • reposting");
+                updateNotice();
+            }
+        }
+        if (!rocketActive()) return;
+        RocketHealth health = rocket.health;
+        rocket.heartbeat(now);
+        if (health.overdue(now, busy, callbacks.outstanding(), h.hasCallbacks(captureTask))) {
+            if (busy) {
+                // Never queue a second hardware buffer behind a stalled worker.
+                if (!health.warned) {
+                    health.warned = true;
+                    rocket.error("Vision worker has not returned in 6 seconds");
+                }
+                if (now - health.analysisSince >= 20000) stop("Vision worker timed out");
+            } else {
+                long delay = health.loop.fail();
+                rocket.attempt("Lost capture scheduling", delay);
+                if (delay < 0) stop("Capture loop stalled");
+                else schedule(delay);
+            }
+        }
+    }
+
+    private boolean transientLoss() {
+        if (!rocketActive() || (!shade && !uncertain)) return false;
+        long now = SystemClock.elapsedRealtime();
+        RocketHealth health = rocket.health;
+        if (!health.missing(now) && (!shade || now - health.missingSince >= 120000)) return false;
+        if (!health.suspended) {
+            health.suspended = true;
+            rocket.engine.invalidateFrame();
+            RocketLog.event(
+                    shade
+                            ? "Notification shade • withholding input"
+                            : "Temporary Accessibility window loss • waiting");
+        }
+        return true;
+    }
+
+    private void foregroundRestored() {
+        if (!rocketActive() || !rocket.health.suspended) return;
+        RocketHealth health = rocket.health;
+        health.suspended = false;
+        health.missingSince = -1;
+        RocketLog.event("Roblox foreground verified • fresh frame required");
+        if (!busy && !callbacks.outstanding()) schedule(0);
+    }
+
+    private void gestureFailed(String reason) {
+        if (!rocketActive()) {
+            stop(reason);
+            return;
+        }
+        panel.touchable();
+        rocket.engine.invalidateFrame();
+        long delay = rocket.health.gesture.fail();
+        rocket.attempt(reason, delay);
+        if (delay < 0) stop(reason);
+        else schedule(delay);
+    }
+
+    private void problem(String reason, RuntimeException failure) {
+        RocketLog.failure(reason, failure);
+        if (!rocketActive()) {
+            stop(reason);
+            return;
+        }
+        h.removeCallbacks(alarm);
+        callbacks.reset();
+        busy = false;
+        panel.touchable();
+        rocket.engine.invalidateFrame();
+        long delay = rocket.health.loop.fail();
+        rocket.attempt(reason, delay);
+        if (delay < 0) stop(reason);
+        else schedule(Math.max(delay, gestureUntil - SystemClock.elapsedRealtime()));
+    }
+
+    private void panelFailure(String why) {
+        long delay = panelFailures.fail();
+        panelCheck = delay < 0 ? Long.MAX_VALUE : SystemClock.elapsedRealtime() + delay;
+        if (rocketActive()) rocket.attempt(why, delay);
+        else RocketLog.event(why);
+        if (delay < 0) {
+            RocketNotice.attention(
+                    this,
+                    "Floating controls unavailable. Use notification STOP and reconnect"
+                        + " Accessibility.");
+            if (!noticePosted && rocketActive()) stop("Floating controls unavailable");
+        }
+    }
 
     private boolean hasConsent() {
         return prefs != null && prefs.getBoolean(MainActivity.CONSENT, false);
@@ -102,6 +237,7 @@ public class MacroService extends AccessibilityService {
     }
 
     private void updateNotice() {
+        if (RocketGuard.waiting()) return;
         if (!connected || !hasConsent() || !overlayEnabled() || !rocketSelected()) {
             pendingStartUntil = 0;
             if (noticePosted) RocketNotice.cancel(this);
@@ -115,6 +251,7 @@ public class MacroService extends AccessibilityService {
                 && noticeHidden == hidden
                 && RocketNotice.allowed(this)) return;
         noticePosted = RocketNotice.publish(this, on, hidden);
+        noticeCheck = SystemClock.elapsedRealtime() + 10000;
         noticeRunning = on;
         noticeHidden = hidden;
         if (!noticePosted && hidden) setMode(ControlState.Mode.EXPANDED);
@@ -173,11 +310,25 @@ public class MacroService extends AccessibilityService {
         if (!connected) return;
         updateNotice();
         if (!hasConsent() || !overlayEnabled()) {
-            if (active) stop("Paused");
+            if (active) stop("Master switch off");
             removeOverlay();
             return;
         }
         boolean game = roblox();
+        if (RocketGuard.waiting()) {
+            if (!game && !uncertain && !shade) {
+                RocketGuard.abandon(
+                        this, "Roblox is no longer in the foreground. Press START when ready.");
+                noticeRemoved();
+                removeOverlay();
+                return;
+            }
+            if (RocketGuard.resume(this, game)) {
+                noticeRemoved();
+                begin(true);
+            } else return;
+        }
+        if (game) foregroundRestored();
         if (pendingStartUntil > 0
                 && (!shade || SystemClock.elapsedRealtime() >= pendingStartUntil)) {
             boolean launch = game && SystemClock.elapsedRealtime() < pendingStartUntil;
@@ -185,8 +336,17 @@ public class MacroService extends AccessibilityService {
             if (launch && !active) begin();
             updateNotice();
         }
+        if (!game && transientLoss()) return;
+        if (!game && shade && rocketActive()) {
+            stop("Notification shade open too long");
+            return;
+        }
         if (!game && !shade) {
-            if (active) stop("Paused");
+            if (active)
+                stop(
+                        uncertain
+                                ? "Accessibility window unavailable"
+                                : "Paused • left Roblox or screen locked");
             removeOverlay();
             return;
         }
@@ -237,16 +397,22 @@ public class MacroService extends AccessibilityService {
             return false;
         }
         if (!overlayEnabled() || !roblox()) {
-            if (overlayEnabled() && shade && active && rocket != null) {
+            if (overlayEnabled() && transientLoss()) {
                 if (!callbacks.outstanding()) {
                     busy = false;
                     schedule(110);
                 }
                 return false;
             }
-            stop("Paused");
+            stop(
+                    uncertain
+                            ? "Accessibility window unavailable"
+                            : shade
+                                    ? "Notification shade open too long"
+                                    : "Paused • left Roblox or screen locked");
             return false;
         }
+        foregroundRestored();
         return true;
     }
 
@@ -276,7 +442,7 @@ public class MacroService extends AccessibilityService {
     }
 
     private String startLabel() {
-        return "START 0.25 • " + (rocketSelected() ? "Rocket Race" : selectedMode(prefs).label);
+        return "START 0.26 • " + (rocketSelected() ? "Rocket Race" : selectedMode(prefs).label);
     }
 
     private Frames frames;
@@ -285,10 +451,17 @@ public class MacroService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        RocketLog.init(this);
+        if (rocketActive()) handingOff = RocketGuard.hold(this);
+        RocketLog.event("Accessibility connected");
         connection = AccessSetup.Connection.IDLE;
         connected = false;
         h.removeCallbacks(overlayMonitor);
         stop("Reconnected");
+        handingOff = false;
+        panelFailures.ok();
+        panelCheck = 0;
+        absentBinding = 0;
         removeOverlay();
         if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(consentListener);
         prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
@@ -311,6 +484,8 @@ public class MacroService extends AccessibilityService {
             patterns = new GameHud.Patterns(getAssets().open("hud.txt"));
             if (history == null) history = new RunHistory(getApplicationContext());
         } catch (Exception e) {
+            RocketLog.failure("Template load failed", e);
+            RocketNotice.attention(this, "Could not load controls. Check the installed version.");
             connection = AccessSetup.Connection.FAILED;
             stopSelf();
             return;
@@ -343,6 +518,7 @@ public class MacroService extends AccessibilityService {
 
     private boolean roblox() {
         shade = false;
+        uncertain = false;
         try {
             KeyguardManager keyguard = getSystemService(KeyguardManager.class);
             PowerManager power = getSystemService(PowerManager.class);
@@ -351,7 +527,10 @@ public class MacroService extends AccessibilityService {
                     || power == null
                     || !power.isInteractive()) return false;
             AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root == null) return rocketSelected() && checkWindows(null);
+            if (root == null) {
+                uncertain = true;
+                return rocketSelected() && checkWindows(null);
+            }
             try {
                 String pkg = String.valueOf(root.getPackageName());
                 if ("com.roblox.client".equals(pkg)) return gameForeground(root);
@@ -366,12 +545,17 @@ public class MacroService extends AccessibilityService {
                 root.recycle();
             }
         } catch (RuntimeException e) {
+            uncertain = true;
+            if (rocketActive() && !rocket.health.suspended)
+                RocketLog.failure("Foreground verification failed", e);
             return false;
         }
     }
 
     private boolean gameForeground(AccessibilityNodeInfo root) {
         lastGameAt = SystemClock.elapsedRealtime();
+        uncertain = false;
+        if (windowCaptureFailed && lastGameAt >= nextWindowProbe) windowCaptureFailed = false;
         gameWindow = -1;
         if (rocketSelected() && Build.VERSION.SDK_INT >= 34 && !windowCaptureFailed) {
             Rect bounds = new Rect();
@@ -423,10 +607,15 @@ public class MacroService extends AccessibilityService {
                 try {
                     if (!"com.roblox.client".equals(String.valueOf(app.getPackageName()))) {
                         lastGameAt = -1;
+                        uncertain = false;
                         return false;
                     }
                     shade = system;
-                    return !system && controls && w.isFocused() && gameForeground(app);
+                    uncertain = !system;
+                    return !system
+                            && (controls || activePackage == null)
+                            && w.isFocused()
+                            && gameForeground(app);
                 } finally {
                     app.recycle();
                 }
@@ -463,11 +652,26 @@ public class MacroService extends AccessibilityService {
     }
 
     private void begin() {
-        if (active) return;
+        begin(false);
+    }
+
+    private void begin(boolean resumed) {
+        if (active || RocketGuard.waiting()) return;
         pendingStartUntil = 0;
-        if (!permitted()) return;
-        if (SystemClock.elapsedRealtime() < gestureUntil) {
+        if (!permitted()) {
+            if (resumed) {
+                RocketGuard.finish();
+                RocketNotice.attention(
+                        this, "Roblox unavailable after reconnect. Press START when ready.");
+            }
+            return;
+        }
+        if (processing.get() || SystemClock.elapsedRealtime() < gestureUntil) {
             if (overlay != null) overlay.setText("START • Try again");
+            if (resumed) {
+                RocketGuard.finish();
+                RocketNotice.attention(this, "Previous input still releasing. Press START again.");
+            }
             rocketLabel = "START • Try again";
             return;
         }
@@ -481,11 +685,17 @@ public class MacroService extends AccessibilityService {
                         new Frames(
                                 new RocketVision(
                                         this::load, prefs.getInt(RocketSession.DETECTION, 100)));
-                rocket = new RocketSession(this, prefs, SystemClock.elapsedRealtime());
+                rocket = new RocketSession(this, prefs, SystemClock.elapsedRealtime(), resumed);
+                panelFailures.ok();
+                panelCheck = 0;
+                RocketGuard.start(this);
                 updateNotice();
                 showRocket();
                 schedule(60);
             } catch (java.io.IOException | RuntimeException e) {
+                RocketLog.failure("Rocket setup failed", e);
+                RocketGuard.finish();
+                RocketNotice.attention(this, "Rocket Race setup failed. Export diagnostics.");
                 stop("Rocket setup failed");
             }
             return;
@@ -516,10 +726,24 @@ public class MacroService extends AccessibilityService {
         h.removeCallbacks(exitAlarm);
         scheduledExit = -1;
         if (rocket != null) {
-            rocket.stop(SystemClock.elapsedRealtime());
+            boolean normal =
+                    why.equals("Stopped")
+                            || why.equals("Race complete")
+                            || why.equals("Macro changed")
+                            || why.equals("Master switch off")
+                            || why.equals("Consent revoked")
+                            || why.startsWith("Paused");
+            if (!handingOff) RocketGuard.finish();
+            if (!normal) rocket.error(why);
+            rocket.stop(SystemClock.elapsedRealtime(), why);
+            if (!normal && !handingOff)
+                RocketNotice.attention(
+                        this, why + ". Check Roblox and Accessibility, then press START.");
             rocket = null;
         }
         if (panel != null) panel.touchable();
+        Frames old = frames;
+        if (old != null && !vision.isShutdown()) vision.execute(old::release);
         frames = null;
         displayedState = null;
         h.removeCallbacks(captureTask);
@@ -534,18 +758,36 @@ public class MacroService extends AccessibilityService {
     private void showRocket() {
         if (panel == null || !connected || !rocketSelected() || !overlayEnabled() || !hasConsent())
             return;
+        long now = SystemClock.elapsedRealtime();
+        if (panel.detached(mode(), now)) {
+            panel.remove();
+            panelFailure("Floating window detached");
+            return;
+        }
+        if (panel.attached() && panelFailures.ok()) {
+            if (rocketActive()) rocket.recovered("Floating controls reattached");
+            else RocketLog.event("Floating controls restored");
+        }
+        if (now < panelCheck && mode() != ControlState.Mode.HIDDEN) return;
         String label =
                 rocket == null
                         ? rocketLabel
                         : "STOP • Rocket • " + rocket.engine.state.name().replace('_', ' ');
         boolean diagnostics = rocket != null && rocket.debug;
-        panel.show(
-                mode(),
-                rocket != null,
-                diagnostics,
-                gameWindow < 0,
-                label,
-                diagnostics ? rocket.debugLabel(SystemClock.elapsedRealtime()) : "");
+        try {
+            panel.show(
+                    mode(),
+                    rocket != null,
+                    diagnostics,
+                    gameWindow < 0,
+                    label,
+                    diagnostics ? rocket.debugLabel(SystemClock.elapsedRealtime()) : "");
+        } catch (RuntimeException failure) {
+            RocketLog.failure("Control window exception", failure);
+            panel.remove();
+        }
+        if (mode() != ControlState.Mode.HIDDEN && panel.bounds() == null)
+            panelFailure("Cannot add floating window");
     }
 
     private void armExit() {
@@ -581,7 +823,7 @@ public class MacroService extends AccessibilityService {
         try {
             executeAction(exit);
         } catch (RuntimeException e) {
-            stop("Gesture error");
+            problem("Gesture error", e);
         }
     }
 
@@ -595,6 +837,7 @@ public class MacroService extends AccessibilityService {
     private void schedule(long ms) {
         if (active) {
             h.removeCallbacks(captureTask);
+            if (rocket != null) rocket.health.nextWork = SystemClock.elapsedRealtime() + ms;
             h.postDelayed(captureTask, ms);
         }
     }
@@ -602,7 +845,14 @@ public class MacroService extends AccessibilityService {
     private void captureFailed(int ticket, String reason) {
         if (!active || ticket != generation) return;
         busy = false;
-        if (++errors >= 5) stop(reason);
+        if (rocketActive()) {
+            rocket.health.analysisSince = -1;
+            rocket.engine.invalidateFrame();
+            long wait = rocket.health.capture.fail();
+            rocket.attempt(reason, wait);
+            if (wait < 0) stop("Screenshot recovery exhausted • " + reason);
+            else schedule(wait);
+        } else if (++errors >= 5) stop(reason);
         else schedule(550);
     }
 
@@ -627,15 +877,18 @@ public class MacroService extends AccessibilityService {
         if (!permitted()) return;
         switch (result) {
             case CAPTURE_FAILED:
-                captureFailed(generation, "Capture timeout");
+                if (rocketActive() && captureWindow) fallbackCapture("Window capture timeout");
+                else captureFailed(generation, "Capture timeout");
                 break;
             case RESCAN:
                 // The finite stroke and its grace interval have both elapsed.
                 // Only a new screenshot can authorize the next action.
-                schedule(70);
+                if (rocketActive()) gestureFailed("Gesture callback timeout");
+                else schedule(70);
                 break;
             case STOP:
-                stop("Gesture timeout");
+                if (rocketActive()) gestureFailed("Repeated gesture callback timeout");
+                else stop("Gesture timeout");
                 break;
             default:
                 break;
@@ -643,7 +896,7 @@ public class MacroService extends AccessibilityService {
     }
 
     private void capture() {
-        if (!active || busy || !permitted()) return;
+        if (!active || busy || callbacks.outstanding() || !permitted()) return;
         long now = SystemClock.elapsedRealtime();
         if (nextCapture > now) {
             schedule(nextCapture - now);
@@ -662,6 +915,7 @@ public class MacroService extends AccessibilityService {
         final int ticket = generation;
         final long id = watch(false, 1200);
         final int target = rocket != null ? gameWindow : -1;
+        captureWindow = target >= 0;
         final Rect obscured = target < 0 && rocket != null ? panel.bounds() : null;
         try {
             TakeScreenshotCallback callback =
@@ -676,17 +930,27 @@ public class MacroService extends AccessibilityService {
                                         || ticket != generation
                                         || !permitted()) return;
                                 int w = buf.getWidth(), height = buf.getHeight();
+                                if (rocketActive()
+                                        && (frames.width != w || frames.height != height))
+                                    RocketLog.event(
+                                            "Capture "
+                                                    + w
+                                                    + "x"
+                                                    + height
+                                                    + " "
+                                                    + (target >= 0 ? "game window" : "display"));
                                 if (target >= 0) {
                                     Rect bounds = wm.getCurrentWindowMetrics().getBounds();
                                     if (target != gameWindow
                                             || w != bounds.width()
                                             || height != bounds.height()) {
-                                        fallbackCapture();
+                                        fallbackCapture("Roblox window changed");
                                         return;
                                     }
                                 }
                                 if (!GameLayout.landscape(w, height)) {
-                                    stop("Landscape/layout");
+                                    if (rocketActive()) captureFailed(ticket, "Landscape/layout");
+                                    else stop("Landscape/layout");
                                     return;
                                 }
                                 // A drag may have moved the window during an asynchronous capture.
@@ -695,13 +959,30 @@ public class MacroService extends AccessibilityService {
                                         latest != null && !latest.equals(obscured) ? latest : null;
                                 Frames session = frames;
                                 ColorSpace space = s.getColorSpace();
-                                vision.execute(
-                                        () ->
-                                                analyzeFrame(
-                                                        session, buf, space, ticket, now, obscured,
-                                                        extra));
+                                if (rocketActive())
+                                    rocket.health.analysisSince = SystemClock.elapsedRealtime();
+                                if (!processing.compareAndSet(false, true)) {
+                                    captureFailed(ticket, "Worker still processing");
+                                    return;
+                                }
+                                try {
+                                    vision.execute(
+                                            () -> {
+                                                try {
+                                                    analyzeFrame(
+                                                            session, buf, space, ticket, now,
+                                                            obscured, extra);
+                                                } finally {
+                                                    processing.set(false);
+                                                }
+                                            });
+                                } catch (RuntimeException rejected) {
+                                    processing.set(false);
+                                    throw rejected;
+                                }
                                 submitted = true;
                             } catch (RuntimeException e) {
+                                if (rocketActive()) RocketLog.failure("Screenshot delivery", e);
                                 captureFailed(ticket, "Capture error");
                             } finally {
                                 if (!submitted) buf.close();
@@ -712,7 +993,10 @@ public class MacroService extends AccessibilityService {
                         public void onFailure(int code) {
                             if (!received(id)) return;
                             if (target >= 0 && code != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT)
-                                fallbackCapture();
+                                fallbackCapture("Window capture error " + code);
+                            else if (rocketActive()
+                                    && code == ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS)
+                                stop("Screenshot permission lost");
                             else captureFailed(ticket, "Capture " + code);
                         }
                     };
@@ -721,17 +1005,18 @@ public class MacroService extends AccessibilityService {
             else takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), callback);
         } catch (RuntimeException e) {
             if (!received(id)) return;
-            if (target >= 0) fallbackCapture();
+            if (rocketActive()) RocketLog.failure("Screenshot request", e);
+            if (target >= 0) fallbackCapture("Window capture exception");
             else captureFailed(ticket, "Capture error");
         }
     }
 
-    private void fallbackCapture() {
+    private void fallbackCapture(String why) {
+        nextWindowProbe = SystemClock.elapsedRealtime() + 120000;
         windowCaptureFailed = true;
         gameWindow = -1;
-        busy = false;
+        captureFailed(generation, why + " • switching to masked display capture");
         showRocket();
-        schedule(0);
     }
 
     // A previous session may finish after STOP. Its private buffers and engine
@@ -766,17 +1051,42 @@ public class MacroService extends AccessibilityService {
                             busy = false;
                             errors = 0;
                             try {
+                                RocketHealth health = rocket.health;
+                                health.analysisSince = -1;
+                                health.warned = false;
+                                if (health.capture.ok()) rocket.recovered("Screenshot received");
+                                if (!view.flight()
+                                        && !view.loading
+                                        && !view.menu
+                                        && !view.lobby
+                                        && !view.rewards
+                                        && !view.finished
+                                        && view.yesX <= 0)
+                                    checkReconnect(view, session.screen, captured);
+                                int prior = rocket.engine.watch.rescans;
                                 Action a =
                                         rocket.step(
                                                 view,
                                                 session.scaled,
                                                 captured,
                                                 SystemClock.elapsedRealtime());
+                                if (prior != rocket.engine.watch.rescans) {
+                                    session.misses = 3;
+                                    if (rocket.engine.watch.attempts >= 2 && gameWindow >= 0) {
+                                        windowCaptureFailed = true;
+                                        nextWindowProbe = SystemClock.elapsedRealtime() + 30000;
+                                        gameWindow = -1;
+                                        RocketLog.event(
+                                                "Trying full display and recalibrating HUD");
+                                    }
+                                }
                                 armExit();
                                 showRocket();
                                 executeAction(a);
+                                if (rocketActive() && health.loop.ok())
+                                    rocket.recovered("Capture loop responsive");
                             } catch (RuntimeException e) {
-                                stop("Rocket control error");
+                                problem("Rocket control error", e);
                             }
                         });
                 return;
@@ -798,11 +1108,94 @@ public class MacroService extends AccessibilityService {
                         }
                     });
         } catch (RuntimeException e) {
+            if (session.rocketVision != null) RocketLog.failure("Vision exception", e);
             h.post(() -> captureFailed(ticket, "Screenshot error"));
         } finally {
             if (software != null) software.recycle();
             if (hw != null) hw.recycle();
             buf.close();
+        }
+    }
+
+    private static ReconnectPrompt promptPatterns() {
+        ReconnectPrompt prompt = new ReconnectPrompt();
+        Bitmap bitmap = Bitmap.createBitmap(260, 42, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas c = new Canvas(bitmap);
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setTextSize(30);
+            paint.setColor(Color.WHITE);
+            int[] pixels = new int[260 * 42];
+            for (int i = 0; i < 6; i++) {
+                paint.setTypeface(
+                        i < 3
+                                ? Typeface.DEFAULT_BOLD
+                                : Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                c.drawColor(Color.BLACK);
+                c.drawText(ReconnectPrompt.WORDS[i % 3], 2, 32, paint);
+                bitmap.getPixels(pixels, 0, 260, 0, 0, 260, 42);
+                prompt.reference(i, pixels, 260, 42);
+            }
+        } finally {
+            bitmap.recycle();
+        }
+        return prompt;
+    }
+
+    private long nextReconnectCheck;
+
+    private Rect visibleLabel(AccessibilityNodeInfo root, String label) {
+        java.util.List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(label);
+        Rect result = null;
+        try {
+            for (AccessibilityNodeInfo n : nodes) {
+                if (!n.isVisibleToUser()
+                        || !n.isEnabled()
+                        || !"com.roblox.client".equals(String.valueOf(n.getPackageName())))
+                    continue;
+                if (!label.equalsIgnoreCase(String.valueOf(n.getText()).trim())
+                        && !label.equalsIgnoreCase(
+                                String.valueOf(n.getContentDescription()).trim())) continue;
+                if (result != null) return null;
+                result = new Rect();
+                n.getBoundsInScreen(result);
+                if (result.isEmpty()) return null;
+            }
+            return result;
+        } finally {
+            for (AccessibilityNodeInfo n : nodes) n.recycle();
+        }
+    }
+
+    // Only inspect a short allowlist of Roblox UI labels on unrecognized screens.
+    // Do not store window content or interact with the underlying Settings UI.
+    private void checkReconnect(RocketVision.View v, GameLayout g, long captured) {
+        if (v.reconnectX > 0 || captured < nextReconnectCheck) return;
+        nextReconnectCheck = captured + 900;
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return;
+        try {
+            if (!"com.roblox.client".equals(String.valueOf(root.getPackageName()))) return;
+            Rect title = visibleLabel(root, "Disconnected");
+            if (title == null) return;
+            Rect leave = visibleLabel(root, "Leave"), retry = visibleLabel(root, "Reconnect");
+            if (leave == null
+                    || retry == null
+                    || retry.width() > g.w * .4f
+                    || retry.height() > g.h * .20f) return;
+            ReconnectPrompt.accept(
+                    v,
+                    (title.exactCenterX() - g.x) / g.w,
+                    (title.exactCenterY() - g.y) / g.h,
+                    (leave.exactCenterX() - g.x) / g.w,
+                    (leave.exactCenterY() - g.y) / g.h,
+                    (retry.exactCenterX() - g.x) / g.w,
+                    (retry.exactCenterY() - g.y) / g.h);
+        } catch (RuntimeException failure) {
+            RocketLog.failure("Cannot read reconnect labels", failure);
+            nextReconnectCheck = captured + 30000;
+        } finally {
+            root.recycle();
         }
     }
 
@@ -831,6 +1224,7 @@ public class MacroService extends AccessibilityService {
     private static final class Frames {
         final RunEngine engine;
         final RocketVision rocketVision;
+        ReconnectPrompt disconnectPrompt;
         final int[][] pixels = {new int[WIDTH * HEIGHT], new int[WIDTH * HEIGHT]};
         final int[] hud = new int[OCR_W * OCR_H];
         final SizeReader reader = new SizeReader();
@@ -863,9 +1257,16 @@ public class MacroService extends AccessibilityService {
 
         Frames(RocketVision rocketVision) {
             this.rocketVision = rocketVision;
+            disconnectPrompt = promptPatterns();
             labels = null;
             engine = null;
             reverse = false;
+        }
+
+        void release() {
+            scaled.recycle();
+            crop.recycle();
+            sizeBitmap.recycle();
         }
 
         RocketVision.View readRocket(Bitmap source) {
@@ -879,7 +1280,10 @@ public class MacroService extends AccessibilityService {
             render(source, screen, pixels[0]);
             RocketVision.View v = rocketVision.read(pixels[0], .45f * screen.w / screen.h);
             if (v.flight() || v.menu || v.rewards || v.lobby || v.yesX > 0) misses = 0;
-            else misses++;
+            else {
+                if (!v.loading && !v.finished) disconnectPrompt.detect(pixels[0], v);
+                misses++;
+            }
             return v;
         }
 
@@ -1110,7 +1514,11 @@ public class MacroService extends AccessibilityService {
                             @Override
                             public void onCompleted(GestureDescription g) {
                                 if (!received(id) || !active || ticket != generation) return;
-                                if (rocket != null) panel.touchable();
+                                if (rocket != null) {
+                                    panel.touchable();
+                                    if (rocket.health.gesture.ok())
+                                        rocket.recovered("Gesture delivered");
+                                }
                                 schedule(
                                         rocket == null
                                                         && frames.engine.mode == Mode.SMART
@@ -1127,30 +1535,59 @@ public class MacroService extends AccessibilityService {
                                     // A real finger touching the controls cancels an injected
                                     // stroke.
                                     // Re-read the HUD before attempting any further input.
-                                    schedule(40);
+                                    if (panel.touching() || shade) schedule(70);
+                                    else gestureFailed("Gesture cancelled");
                                 } else stop("Gesture cancelled");
                             }
                         },
                         h);
-        if (!ok) stop("Gesture rejected");
+        if (!ok && received(id)) gestureFailed("Gesture rejected");
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
-        if (connected) refreshOverlay();
+        if (connected) {
+            if (rocketSelected()) {
+                h.removeCallbacks(overlayMonitor);
+                h.post(overlayMonitor);
+            } else refreshOverlay();
+        }
     }
 
     @Override
     public void onInterrupt() {
-        stop("Interrupted");
+        if (rocketActive()) {
+            RocketLog.event("Accessibility interrupted • request fresh screen");
+            rocket.engine.invalidateFrame();
+            if (!busy && !callbacks.outstanding()) schedule(500);
+        } else stop("Interrupted");
     }
 
-    private void disconnect() {
+    private int absentBinding;
+
+    void checkBinding() {
+        if (!rocketActive() || !connected) return;
+        if (!h.hasCallbacks(overlayMonitor)) {
+            RocketLog.event("Re-arming missing overlay monitor");
+            h.post(overlayMonitor);
+        }
+        if (getServiceInfo() != null) {
+            absentBinding = 0;
+            return;
+        }
+        if (++absentBinding >= 2) disconnect();
+    }
+
+    void disconnect() {
+        if (!connected && !active) return;
+        if (rocketSelected()) RocketLog.event("Accessibility disconnected");
+        if (rocketActive()) handingOff = RocketGuard.hold(this);
         if (connection == AccessSetup.Connection.CONNECTED)
             connection = AccessSetup.Connection.IDLE;
         connected = false;
         h.removeCallbacks(overlayMonitor);
-        stop("Disabled");
+        stop("Accessibility disconnected");
+        handingOff = false;
         RocketNotice.unbind(this);
         if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(consentListener);
         removeOverlay();

@@ -5,8 +5,10 @@ enum AccessSetup {
     CONSENT("Read the disclosure first. Without consent the service turns itself off."),
     OFF(
             "In Accessibility, find Snow Run Mobile controls under Installed or Downloaded apps."
-                + " Turn on the top switch."),
-    WAITING("Android has enabled Accessibility. Waiting for Snow Run controls to connect."),
+                    + " Turn on the top switch."),
+    WAITING(
+            "Accessibility is enabled but disconnected. If it stays disconnected, open"
+                + " Accessibility settings and switch Snow Run Mobile controls off and back on."),
     FAILED("Snow Run could not load its game images. Turn the service off and try again."),
     READY("Accessibility connected");
 

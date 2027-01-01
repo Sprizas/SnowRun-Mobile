@@ -68,6 +68,7 @@ public class MainActivity extends Activity {
     private boolean refreshing;
     private RunHistory history;
     private LinearLayout results;
+    private static final int EXPORT_LOG = 260;
     private TextView raceStats;
     private LinearLayout snowPane, rocketPane, snowStats, rocketStats;
     private Button snowTab, rocketTab, noticeSetup;
@@ -78,6 +79,7 @@ public class MainActivity extends Activity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        RocketLog.init(this);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
 
         ScrollView scroll = new ScrollView(this);
@@ -102,7 +104,7 @@ public class MainActivity extends Activity {
         TextView title = text("Snow Run Mobile", 28, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
-        TextView version = text("V0.25 • Experimental", 15, MUTED);
+        TextView version = text("V0.26 • Experimental", 15, MUTED);
         version.setGravity(Gravity.CENTER);
         layout.addView(version);
 
@@ -133,6 +135,7 @@ public class MainActivity extends Activity {
                         refreshControls();
                         return;
                     }
+                    if (!checked) RocketGuard.abandon(this, "Master switch off");
                     // A normal OFF is a pause/hide preference, not permission revocation.
                     // MacroService observes this change immediately while connected.
                     prefs.edit().putBoolean(MacroService.OVERLAY_ENABLED, checked).apply();
@@ -162,6 +165,13 @@ public class MainActivity extends Activity {
                                 + " counted once. Individual item quantities vary.",
                         14,
                         MUTED));
+        button(rocketStats, "Export Diagnostic Logs").setOnClickListener(v -> exportLogs());
+        rocketStats.addView(
+                text(
+                        "Save a text file with timings, service events and errors. It contains no"
+                            + " screenshots. Review it before sharing.",
+                        14,
+                        MUTED));
         button(rocketStats, "View flight diagnostics").setOnClickListener(v -> diagnostics());
         showTab(prefs.getBoolean(RocketSession.SELECTED, false));
         review = button(layout, "Review or revoke consent");
@@ -178,6 +188,7 @@ public class MainActivity extends Activity {
                                                     .putBoolean(CONSENT, false)
                                                     .putBoolean(MacroService.OVERLAY_ENABLED, false)
                                                     .apply();
+                                            RocketGuard.abandon(this, "Consent revoked");
                                             RocketSession.clearDebug();
                                             refreshControls();
                                             scroll.fullScroll(View.FOCUS_UP);
@@ -207,6 +218,7 @@ public class MainActivity extends Activity {
         b.setTextSize(16);
         b.setOnClickListener(
                 v -> {
+                    if (!rocket) RocketGuard.abandon(this, "Macro changed");
                     prefs.edit().putBoolean(RocketSession.SELECTED, rocket).apply();
                     showTab(rocket);
                     refreshControls();
@@ -226,7 +238,8 @@ public class MainActivity extends Activity {
             tab.setBackgroundColor(chosen ? GREEN : Color.rgb(37, 49, 68));
             tab.setTextColor(chosen ? BACKGROUND : Color.WHITE);
         }
-        raceStats.setText(RocketSession.read(this).summary());
+        raceStats.setText(
+                RocketSession.sessionSummary(this) + "\n\n" + RocketSession.read(this).summary());
     }
 
     private void toggle(LinearLayout pane, String label, String key, boolean fallback) {
@@ -275,7 +288,14 @@ public class MainActivity extends Activity {
         pane.addView(
                 text(
                         "Drag to move. Tap − for a bubble. Hide keeps the macro running. Use the"
-                            + " Rocket Race notification to show controls or stop.",
+                                + " Rocket Race notification to show controls or stop.",
+                        14,
+                        MUTED));
+        pane.addView(
+                text(
+                        "During a race Android shows an ongoing control notification. For long"
+                            + " sessions keep Roblox visible, the screen awake and notifications"
+                            + " enabled. Check battery restrictions if Accessibility disconnects.",
                         14,
                         MUTED));
         toggle(pane, "Automatic restart", RocketSession.REPEAT, true);
@@ -383,6 +403,30 @@ public class MainActivity extends Activity {
         if (hideOnGrant && RocketNotice.allowed(this)) setVisibilityMode(false);
         hideOnGrant = false;
         syncVisibility();
+    }
+
+    private void exportLogs() {
+        Intent save =
+                new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("text/plain")
+                        .putExtra(
+                                Intent.EXTRA_TITLE,
+                                "RocketRace-" + System.currentTimeMillis() + ".txt");
+        try {
+            startActivityForResult(save, EXPORT_LOG);
+        } catch (RuntimeException unavailable) {
+            Toast.makeText(this, "No document picker is available.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == EXPORT_LOG
+                && resultCode == RESULT_OK
+                && data != null
+                && data.getData() != null) RocketLog.export(this, data.getData());
     }
 
     private void diagnostics() {
@@ -716,6 +760,7 @@ public class MainActivity extends Activity {
 
     // Reports Android's enabled-service setting, not a guarantee of live connection.
     private boolean isAccessibilityEnabled() {
+        if (RocketGuard.listed(this)) return true;
         try {
             AccessibilityManager manager =
                     (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);

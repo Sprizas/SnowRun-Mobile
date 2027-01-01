@@ -1,4 +1,4 @@
-# Snow Run Mobile V0.25
+# Snow Run Mobile V0.26
 
 One native Android app controls two Roblox activities. **Snow Run** aims for points across consecutive runs. **Rocket Race** aims for successful ×12 reward cycles per hour. Switching tabs stops the old session, cancels any pending exit and requires another START. The two tabs share one Accessibility service, screen capture worker, gesture dispatcher and permission disclosure.
 
@@ -34,8 +34,28 @@ If Android explicitly reports a restricted setting or an administrator policy, f
 - In the Rocket Race tab, use **Enable notification controls** and allow notifications. On Android 13 and later the app can request notification permission. If the channel is blocked, enable **Rocket Race controls** in Android notification settings. The notification requires the existing Accessibility service, consent, Rocket Race selection and master macro switch.
 - Tap **Hide** or turn off **Show floating controls** in the Rocket Race tab to remove the panel and bubble. Expand the notification to see **Show floating controls** or **Hide floating controls** and **START** or **STOP**. If Android blocks the notification, hidden mode is unavailable so a stop control remains accessible. The master **Enable floating macro** switch still stops automation.
 - Keep Roblox in the foreground. With Roblox behind the notification shade, close the shade after using an action. No new game touches are authorized while System UI owns focus. A START requested from the shade expires after 10 seconds. An open notification shade can delay a tap. The exit clock continues running.
-- The delay, visibility and independent panel and bubble positions are saved locally. Positions scale to the available landscape area, avoiding system bars and cutouts. Reconnecting Accessibility restores preferences. Starting gameplay still requires START.
+- The delay, visibility and independent panel and bubble positions are saved locally. Positions scale to the available landscape area, avoiding system bars and cutouts. Restoring preferences does not start gameplay. The recovery rules below apply only to an interrupted active session.
 - Android 14 and later use a screenshot of the Roblox window where full-screen window coordinates match. Android 11–13 and window-capture fallback mask the control rectangle during analysis. If it would cover a critical HUD region, the panel temporarily moves clear while running. The saved position is unchanged. For a completely unobstructed view use **Hide**.
+
+### V0.26 recovery and long sessions
+
+Keep Roblox visible, the screen awake and the phone unlocked. Connect power and check the phone's battery and temperature during a supervised trial. In HyperOS, check Snow Run Mobile's app battery settings if Android restricts it. Enable both **Rocket Race controls** and **Rocket Race needs attention** in Android notifications. If these are blocked, the phone may suppress the control notification or a recovery warning.
+
+**If the rocket bubble disappears**, expand the notification. If necessary use STOP, then open Snow Run Mobile and check the Accessibility status. When it stays enabled but disconnected, go to **Accessibility → Installed apps → Snow Run Mobile controls** and turn the service off and back on. Return to the app, confirm **Accessibility connected**, open Roblox and use START. The app cannot enable the service for you.
+
+During an active Rocket session, a foreground service monitors the existing Accessibility service and keeps the STOP notification available. It uses Android's special-use foreground service type on API 34 and higher. It never captures frames or issues input. Android can deny a foreground start, block notifications, stop processes or decline to reconnect Accessibility. The app reports these conditions when it can. It never overrides Android's permission settings.
+
+- An unexpected disconnect with **Automatic restart** enabled permits a 60-second wait for Android to rebind. The app checks consent, the selected macro, the master switch and Android's enabled-service list. Roblox must be back in the foreground on two checks at least 450 ms apart. The new engine needs fresh evidence before acting. Rebind attempts are limited to three in ten minutes.
+- STOP, switching macros and disabling the master switch or consent cancel automatic recovery. There is no boot startup. A system restart of the foreground monitor can request one handoff after a confirmed Android low-memory kill only on the same boot, with an open session checkpoint less than a minute old and a ten-minute cooldown. A crash or unexplained process exit requires a new START.
+- Start, loading, countdown, flight, ×12, End Race, Yes, result and lobby return have separate deadlines. New milestones and meaningful bar growth extend the relevant deadlines. A repeated button or alternating loading screens cannot keep a failed entry alive forever. The watchdog retries with waits of 1, 3.5, 10 and 25 seconds. It recalibrates the viewport, resets steering and rechecks the HUD. A missing ×12 star never authorizes an exit.
+- Screenshot and gesture errors have independent retry budgets. A failed window capture can fall back to masked display capture. Lost overlay windows and missing scheduling callbacks are checked independently. The monitor never starts a second capture worker to bypass a frozen one.
+- Ordinary network waits use the loading and recovery paths. The English **Disconnected** dialog requires both **Leave** and **Reconnect** in the expected layout and two matching observations. Reconnect is attempted up to three times. The app does not guess coordinates, open server listings, relaunch Roblox, enter credentials or handle every disconnection dialog. If a changed UI or spawn cannot be recognized, check Roblox manually.
+
+### Exporting diagnostics
+
+Select **Rocket Race → Export Diagnostic Logs**, choose a location in the Android file picker, and share the saved text file if needed. Export before reinstalling or clearing app data. Logs are local and independent of the optional debug preview. They include times, settings, counts, UI states, capture method, errors, memory samples, retries, successful recovery events and available crash traces. They exclude screen images and game chat. Review the file before sharing because stack traces can contain device or file details.
+
+The log retains up to four 256 KiB segments. Session checkpoints update on transitions and approximately every 15 seconds. After an abrupt termination, recent records may be missing. On the next component start, an unclosed session is marked unknown unless Android provides a matching process exit record. The session summary distinguishes attempts from successful recoveries and shows the most recent error and stop reason. A disconnected flight without a verified result is recorded separately from completed races.
 
 ### Tuning and diagnostics
 
@@ -48,6 +68,8 @@ Start both sensitivity sliders at 100%. Lower **Steering sensitivity** for overs
 Rocket Race counters live in their own app-private preferences. Confirmed race endings count once, including early exits. Success requires a verified ×12 before the end. Manual STOP without a result is excluded from completed races. Success rate divides successes by completed races. Hourly rates use cumulative active time, including failed attempts, countdowns, rewards, recovery and restart time. Average flight to ×12 starts with the first observed flight after a start request. Average full cycle measures from a start request to the returning menu or a completed single-race session. Joining mid-flight skips the unavailable timing samples. A reward screen is counted once per race. Item quantities are not reliably visible, so the app reports reward screens per hour. Recovery attempts include retries and renewed searches after timeouts.
 
 ### Offline Rocket Race verification
+
+Run `bash checks/run.sh` for the Snow Run, Rocket Race and recovery suites. The recovery suite advances a virtual clock for 24 hours across 240,000 scripted observations. It tests control logic, retry budgets and log rotation without waiting a day. Run `bash checks/run.sh --rocket-soak` for a separate repeated-image test that samples Java heap under a 48 MiB limit. Neither test runs the Android service or measures device power, OS rebind behavior or real gameplay performance.
 
 The Android app needs no Python dependencies. On a development machine the optional replay uses PyAV (FFmpeg) and OpenCV, with JDK 17 and Android SDK 35. The crop below removes the black bands in the supplied 1280 × 720 replacement recording. Omit it for an uncropped landscape video. Set the interval to 0 for every original presentation timestamp.
 
@@ -120,13 +142,13 @@ Android SQLite stores completion time, elapsed time, mode, points and reading so
 
 The score and clock reader uses local templates in `app/src/main/assets/hud.txt`. The first 11 lines are normalized 8 by 10 digit and S patterns. The next 101 lines are binary 48 by 18 clock masks, one per second from 0:00 to 1:40. The first 91 masks came from the V0.17 recording. The last ten use majority samples from the V0.22 gameplay recording. The last 11 lines contain normalized digit and prefix templates derived from the V0.18 Smart and Circle videos for dark red score gradients. The fallback checks digit spacing, contrast and the full prefix. It rejects ambiguous readings and tries again on a later frame. Effects, display scaling and game UI changes can cause errors. Score digits can keep changing after the clock reaches zero. Check the history against the visible HUD during initial testing.
 
-The package and service are unchanged. Accessibility can inspect the active window, capture the whole display and dispatch touch gestures. The service checks that Roblox is foreground before capture and dispatch. Captures are processed in memory. The app has no internet or storage permission. No root, ADB, Wi-Fi debugging, remote OCR or connected computer is needed for operation. Roblox still requires its usual game connection. Use only where automation is permitted.
+The package and Accessibility service identities are unchanged. Rocket Race also uses a non-exported foreground service during active sessions. Accessibility can inspect the active window, capture the whole display and dispatch touch gestures. The service checks that Roblox is foreground before capture and dispatch. Captures are processed in memory. The app has no internet or storage permission. No root, ADB, Wi-Fi debugging, remote OCR or connected computer is needed for operation. Roblox still requires its usual game connection. Use only where automation is permitted.
 
 The original prototype was reported as blocked by Google Play Protect. Keep device protections enabled. A valid APK signature verifies package integrity and does not establish safety.
 
 ## Build and verification
 
-Use JDK 17, Gradle 8.9, Android SDK 35, Android Gradle Plugin 8.7.3 and the existing Gradle project. Set ANDROID_HOME to the SDK. Minimum Android API is 30. The GitHub workflow supports manual builds and pushes to main. It runs both JVM check suites, verifies the debug signature and publishes SnowRun-Mobile-APK.
+Use JDK 17, Gradle 8.9, Android SDK 35, Android Gradle Plugin 8.7.3 and the existing Gradle project. Set ANDROID_HOME to the SDK. Minimum Android API is 30. The GitHub workflow supports manual builds and pushes to main. It runs the JVM check suites, verifies the debug signature and publishes SnowRun-Mobile-APK.
 
 ```sh
 bash checks/run.sh

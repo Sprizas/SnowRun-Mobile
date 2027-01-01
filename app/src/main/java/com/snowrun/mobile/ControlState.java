@@ -99,6 +99,12 @@ final class ControlState {
         return (y - top) / (float) Math.max(1, maxY - top);
     }
 
+    static boolean needsRepair(Mode mode, boolean exists, boolean attached, long age) {
+        // addView attaches asynchronously. An intentional Hide must never
+        // trigger a rebuild, even if a stale window reference still exists.
+        return mode != Mode.HIDDEN && exists && !attached && age > 1200;
+    }
+
     static boolean dragged(float dx, float dy, int slop) {
         return dx * dx + dy * dy > (float) slop * slop;
     }
